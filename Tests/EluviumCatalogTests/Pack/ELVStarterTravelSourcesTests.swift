@@ -154,8 +154,8 @@ struct ELVStarterTravelSourcesTests {
             #expect(!source.use.contains("gmapsMetas"), "\(id)")
             let metaStep = try #require(source.fetch?.resolvedSteps.last, "\(id)")
             let names = try #require(metaStep.fields, "\(id)").map(\.name)
-            #expect(names == ["metaNameRaw", "metaName", "address", "locality", "placeType", "category", "rating"], "\(id)")
-            #expect(source.label == ["title", "metaName"], "\(id)")
+            #expect(names == ["metaNameRaw", "metaName", "address", "locality", "placeType", "category", "rating", "image"], "\(id)")
+            #expect(source.label == ["metaName", "title"], "\(id)")
         }
         // The share source renders, so its metas ride the flat ladder.
         #expect(try declared("gmaps.share").use.contains("gmapsMetas"))
@@ -700,5 +700,51 @@ struct ELVStarterTravelSourcesTests {
         #expect(redirector.examples.isEmpty)
         #expect(ELVCatalogFamilies.families["media"]?.contains("shortlinks.media") == true)
         #expect(ELVCatalogFamilies.families["travel"]?.contains("shortlinks.media") == false)
+    }
+}
+
+@Suite("Restaurant share regressions")
+struct ELVRestaurantShareRegressionTests {
+    @Test func `dianping keeps only shared name and link`() throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let input = try #require(ELVPastedInput.parse("【BANANA+香蕉攀岩 (嘉里合集店)】 https://m.dianping.com/shopshare/example"))
+        let preview = try #require(pack.preview(input))
+        #expect(preview.record.sourceId == "dianping.place")
+        #expect(preview.record.fields["title"] == .text("BANANA+香蕉攀岩 (嘉里合集店)"))
+        #expect(preview.record.fields["geo"] == nil)
+        #expect(preview.record.fields["address"] == nil)
+        #expect(preview.pending.isEmpty)
+    }
+
+    @Test func `tabelog uses dedicated restaurant source`() throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        for raw in ["https://tabelog.com/en/tokyo/A1301/A130101/13002251/", "https://s.tabelog.com/tokyo/A1301/A130101/13002251/"] {
+            let input = try #require(ELVPastedInput.parse(raw))
+            let preview = try #require(pack.preview(input))
+            #expect(preview.record.sourceId == "tabelog.restaurant")
+            #expect(preview.record.kind == "food")
+            #expect(preview.record.fields["brand"] == .text("Tabelog"))
+        }
+    }
+}
+
+@Suite("Localized Maps photos")
+struct ELVLocalizedMapsPhotoTests {
+    @Test func `http only clients keep google and localized page name wins`() throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http"], binaryVersion: "0.1"))
+        let source = try #require(pack.source(withId: "gmaps.place"))
+        let url = try #require(URL(string: "https://www.google.co.jp/maps/place/Regional+Name"))
+        let photo = try #require(URL(string: "https://streetviewpixels-pa.googleapis.com/v1/thumbnail?panoid=example"))
+        let context = ELVExtractionContext(url: url, document: ELVDocument(metas: ["og:title": "Tokyo Tower · Tokyo", "og:image": photo.absoluteString]))
+        var extracted = ELVExtractor.extract(fields: source.fields, context: context)
+        let pageFields = try #require(source.fetch?.resolvedSteps.last?.fields)
+        for (key, value) in ELVExtractor.extract(fields: pageFields, context: context).values {
+            extracted.values[key] = value
+        }
+        var enriched = context
+        enriched.fields = extracted.values
+        let record = ELVAssembler.assemble(source: source, context: enriched, preExtracted: extracted)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
     }
 }

@@ -169,6 +169,25 @@ struct ELVMapsMetaClassifierTests {
         #expect(ELVMapsMetaClassifier.category(forTypeText: "Bed & breakfast") == "lodging")
         #expect(ELVMapsMetaClassifier.category(forTypeText: "Embed and breakfast") == nil)
     }
+
+    @Test
+    func `Shop, store, market, and mall types are shopping; food shops stay food`() {
+        for type in [
+            "Department store", "Shopping mall", "Drugstore", "Convenience store", "Souvenir shop", "Fish market",
+            "Supermarket", "Outlet mall", "Boutique", "Bookstore", "Electronics store",
+        ] {
+            #expect(ELVMapsMetaClassifier.category(forTypeText: type) == "shopping", "\(type)")
+        }
+        // Food outranks shopping: somewhere to eat that calls itself a shop.
+        for type in ["Coffee shop", "Donut shop", "Ice cream shop", "Ramen restaurant", "Bubble tea store", "Sandwich shop", "Izakaya restaurant"] {
+            #expect(ELVMapsMetaClassifier.category(forTypeText: type) == "food", "\(type)")
+        }
+        // Shopping outranks attraction: a shopping plaza is a stop to shop at; a bare plaza is a sight.
+        #expect(ELVMapsMetaClassifier.category(forTypeText: "Shopping plaza") == "shopping")
+        #expect(ELVMapsMetaClassifier.category(forTypeText: "Plaza") == "attraction")
+        // Word-bounded still: a storehouse is not a store.
+        #expect(ELVMapsMetaClassifier.category(forTypeText: "Historic storehouse") == nil)
+    }
 }
 
 @Suite("Trail stats")

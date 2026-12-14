@@ -86,7 +86,20 @@ public struct ELVPastedInput: Sendable, Hashable {
     /// before it becomes `leadingText`.
     public static func parse(_ raw: String, policy: ELVPastePolicy = .standard) -> Self? {
         guard raw.count <= policy.maxLength else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = raw.replacingOccurrences(of: "\\&", with: "&")
+            .replacingOccurrences(of: "\\(", with: "(")
+            .replacingOccurrences(of: "\\)", with: ")")
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(")"), let separator = trimmed.range(of: "](", options: .backwards),
+           let opening = trimmed[..<separator.lowerBound].lastIndex(of: "[") {
+            let label = String(trimmed[trimmed.index(after: opening) ..< separator.lowerBound])
+            let prefix = String(trimmed[..<opening]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let leading = prefix.isEmpty ? label : prefix
+            let target = String(trimmed[separator.upperBound ..< trimmed.index(before: trimmed.endIndex)])
+            if let link = Self.link(target, policy: policy) {
+                return Self(text: trimmed, urlText: link.urlText, url: link.url, leadingText: leading, blurb: leading)
+            }
+        }
         guard !trimmed.isEmpty else { return nil }
         if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
             return strictToken(trimmed, policy: policy)

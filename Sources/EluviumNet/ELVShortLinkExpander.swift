@@ -84,6 +84,7 @@ public struct ELVShortLinkExpander: Sendable {
     private static func chaseRequest(_ url: URL, method: String) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.setValue(ELVRequestLocalization.language, forHTTPHeaderField: "Accept-Language")
         // Redirectors behave differently for a bare CFNetwork UA; ride the
         // same persona the fetcher sends.
         request.setValue(ELVUAPersona.mobileSafari.headerValue, forHTTPHeaderField: "User-Agent")

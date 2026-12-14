@@ -13,7 +13,7 @@ enum ELVGoogleMapsURL {
     /// (earlier pairs can belong to intermediate markers), or a
     /// coordinate-shaped `q` / `query` value.
     static func pinCoordinate(in url: String) -> (latitude: Double, longitude: Double)? {
-        dataCoordinate(in: url) ?? coordinatePair(inQuery: url, names: ["q", "query"])
+        dataCoordinate(in: url) ?? coordinatePair(inQuery: url, names: isApple(url) ? ["coordinate", "q"] : ["q", "query"])
     }
 
     /// The viewport the link was copied at: the PATH's `/@lat,lng,zoom`
@@ -26,6 +26,15 @@ enum ELVGoogleMapsURL {
     /// Place label from a `/maps/place/<segment>` path or a non-coordinate
     /// `q` / `query` value, plus-decoded.
     static func placeLabel(in url: String) -> String? {
+        if isApple(url), let components = URLComponents(string: url) {
+            for key in ["name", "q"] {
+                if let value = components.queryItems?.first(where: { $0.name == key })?.value,
+                   !value.isEmpty, commaPair(value) == nil {
+                    // Apple's name parameter is a name, not form-encoded text.
+                    return key == "name" ? value : value.replacingOccurrences(of: "+", with: " ")
+                }
+            }
+        }
         let path = pathPortion(of: url)
         let segments = path.split(separator: "/").map(String.init)
         if let placeIndex = segments.firstIndex(of: "place"), placeIndex + 1 < segments.count {
@@ -68,6 +77,16 @@ enum ELVGoogleMapsURL {
               !ELVCountryNames.namesCountry(parts.last)
         else { return label }
         return parts.reversed().joined(separator: ", ")
+    }
+
+    static func isApple(_ url: String) -> Bool {
+        guard let parsed = URL(string: url) else { return false }
+        return parsed.scheme == "maps" || parsed.host == "maps.apple.com"
+    }
+
+    static func appleAddress(in url: String) -> String? {
+        guard isApple(url) else { return nil }
+        return URLComponents(string: url)?.queryItems?.first(where: { $0.name == "address" })?.value
     }
 
     // MARK: - Path-scoped extraction
@@ -162,11 +181,14 @@ enum ELVMapsMetaClassifier {
     }
 
     /// The coarse category a type segment implies ("Catholic church" →
-    /// "attraction"), or nil for unmapped text. Word-bounded
-    /// (`ELVTokenizedText`) so "parking lot" never reads as a park nor
-    /// "dinner" as an inn, with one tokenization pass instead of a regex
-    /// compile per keyword. Categories are kind tokens: a hiking type
-    /// maps to `trail`, the kind every trail source records.
+    /// "attraction", "Department store" → "shopping"), or nil for unmapped
+    /// text. Word-bounded (`ELVTokenizedText`) so "parking lot" never reads
+    /// as a park nor "dinner" as an inn, with one tokenization pass instead
+    /// of a regex compile per keyword. Categories are kind tokens: a hiking
+    /// type maps to `trail`, the kind every trail source records. Order is
+    /// precedence: food before shopping, so a "Coffee shop" or "Donut shop"
+    /// is somewhere to eat while a "Gift shop" is somewhere to buy; shopping
+    /// before attraction, so a "Shopping plaza" is a shopping stop.
     static func category(forTypeText text: String) -> String? {
         let tokenized = ELVTokenizedText(text)
         func containsAny(_ keywords: [String]) -> Bool {
@@ -174,7 +196,15 @@ enum ELVMapsMetaClassifier {
         }
         if containsAny(["trail", "hiking"]) { return "trail" }
         if containsAny(["hotel", "motel", "lodge", "lodging", "hostel", "resort", "campground", "bed and breakfast", "bed & breakfast", "inn"]) { return "lodging" }
-        if containsAny(["restaurant", "cafe", "coffee", "bakery", "diner", "brewery", "winery", "bar", "food", "pizzeria", "eatery", "bistro", "grill"]) { return "food" }
+        if containsAny([
+            "restaurant", "cafe", "coffee", "bakery", "diner", "brewery", "winery", "bar", "food", "pizzeria", "eatery", "bistro", "grill",
+            "pub", "tavern", "izakaya", "steakhouse", "deli", "patisserie", "dessert", "ice cream", "gelato", "donut", "doughnut",
+            "sandwich", "bagel", "juice", "tea", "boba", "ramen", "noodle", "sushi", "pizza", "burger", "taco", "taqueria", "takeout",
+        ]) { return "food" }
+        if containsAny([
+            "shop", "store", "shopping", "mall", "market", "marketplace", "supermarket", "grocery", "boutique", "outlet",
+            "bazaar", "souvenir", "bookstore", "drugstore", "pharmacy", "arcade",
+        ]) { return "shopping" }
         if containsAny([
             "park", "museum", "attraction", "scenic", "viewpoint", "vista", "overlook", "zoo", "aquarium",
             "theater", "beach", "garden", "landmark", "monument", "church", "cathedral", "basilica", "chapel",

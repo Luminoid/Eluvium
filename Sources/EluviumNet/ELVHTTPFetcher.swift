@@ -55,7 +55,8 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
         var budget = requested
         if let timeoutCap { budget.timeout = min(budget.timeout, timeoutCap) }
         let deadline = ContinuousClock.now + .seconds(budget.timeout)
-        var request = try Self.request(for: url, budget: budget)
+        var request = try Self.request(for: ELVRequestLocalization.url(url), budget: budget)
+        request.setValue(ELVRequestLocalization.language, forHTTPHeaderField: "Accept-Language")
         request.setValue(persona.headerValue, forHTTPHeaderField: "User-Agent")
         request.setValue(accept ?? "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let referer {
@@ -76,7 +77,7 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
         budget: ELVFetchBudget
     ) async throws -> ELVConditionalFetchResult {
         let deadline = ContinuousClock.now + .seconds(budget.timeout)
-        var request = try Self.request(for: url, budget: budget)
+        var request = try Self.request(for: ELVRequestLocalization.url(url), budget: budget)
         request.setValue(ELVUAPersona.mobileSafari.headerValue, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let ifNoneMatch {

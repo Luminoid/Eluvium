@@ -23,7 +23,7 @@ struct ELVStarterPackCompositionTests {
         "camera.lens", "camera.lens.sigma",
         "booking.lodging", "airbnb.lodging", "vrbo.lodging", "agoda.lodging", "expedia.lodging",
         "hostelworld.lodging", "hotels.lodging", "tripadvisor.review", "yelp.review",
-        "gyg.tour", "viator.tour", "klook.tour", "dining.reservations", "carrental.brands",
+        "gyg.tour", "viator.tour", "klook.tour", "tabelog.restaurant", "dianping.place", "dining.reservations", "carrental.brands",
         "xiaohongshu.post", "shortlinks.media",
         "inat.observation", "inat.taxon", "inat.user", "inat.export", "merlin.species", "allaboutbirds.guide", "ebird.mydata",
         "weread.book", "weread.review", "weread.notes",
@@ -76,7 +76,7 @@ struct ELVStarterPackCompositionTests {
 
     @Test
     func `The pack version and prologue survived the split`() {
-        #expect(ELVStarterPack.json.contains("\"packVersion\": \"2026.10.13-starter.1\""))
+        #expect(ELVStarterPack.json.contains("\"packVersion\": \"2026.10.31-starter.1\""))
         #expect(ELVStarterPack.json.hasPrefix("{\n  \"schemaVersion\": 1"))
     }
 

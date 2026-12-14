@@ -79,7 +79,10 @@ extension ELVNativeOps {
         register("maps.splitPlaceLabel", version: 1) { input, context in
             let raw = input["label"] ?? (input["url"] ?? context.url?.absoluteString).flatMap(ELVGoogleMapsURL.placeLabel(in:))
             guard let raw, !raw.isEmpty else { return nil }
-            let (name, locality) = ELVGoogleMapsURL.splitPlaceLabel(raw)
+            let url = input["url"] ?? context.url?.absoluteString ?? ""
+            let (name, locality) = ELVGoogleMapsURL.isApple(url) && URLComponents(string: url)?.queryItems?.contains(where: { $0.name == "name" }) == true
+                ? (raw, ELVGoogleMapsURL.appleAddress(in: url))
+                : ELVGoogleMapsURL.splitPlaceLabel(raw)
             var outputs: [String: ELVValue] = ["name": .text(name)]
             if let locality { outputs["locality"] = .text(locality) }
             return outputs

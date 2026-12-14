@@ -33,7 +33,8 @@ struct ELVStarterPackTests {
         // are minted per sharer like xhslink (2026-10-13). File sources take
         // files, not links: their corpus is the fixture files their
         // EluviumCatalogTests suites import.
-        let exempt: Set = ["komoot.route", "shortlinks.media", "xiaohongshu.post", "flighty.flight", "booking.share"]
+        // Dianping share tokens stay private; name/link fallback is fixture tested.
+        let exempt: Set = ["komoot.route", "shortlinks.media", "xiaohongshu.post", "flighty.flight", "booking.share", "dianping.place"]
         for source in pack.pack.sources where source.seed == nil && !exempt.contains(source.id) && source.match?.file == nil {
             #expect(source.examples.count >= 2, "\(source.id) has \(source.examples.count) examples, needs 2")
         }
@@ -287,7 +288,7 @@ struct ELVStarterPackTests {
         #expect(source.fetch?.resolvedSteps.map(\.mode) == ["none", "dom"])
         let step = try #require(source.fetch?.resolvedSteps.last)
         #expect(step.mode == "dom")
-        #expect(step.when?.missingAny == ["geo"])
+        #expect(step.when?.missingAny == ["geo", "image"])
         let capture = try #require(step.captureCanonical)
         #expect(capture.maxPolls == 20)
         #expect(!ELVRegexCache.matches(capture.untilURLRegex, in: share.absoluteString))
@@ -514,8 +515,9 @@ struct ELVStarterPackTests {
         // enrichment step scoped to the meta fields, fetched at `{origin}`
         // (the pre-capture share page when a render rewrote the link).
         let steps = try #require(source.fetch?.resolvedSteps)
-        #expect(steps.map(\.mode) == ["none", "http"])
-        #expect(steps.last?.when == nil)
+        #expect(steps.map(\.mode) == ["none", "http", "http"])
+        #expect(steps[1].when == nil)
+        #expect(steps.last?.when != nil)
         #expect(steps.last?.url == "{origin}")
         let metaFields = try #require(steps.last?.fields)
         func assembleMetas(_ document: ELVDocument, url: URL) -> ELVRecord {
@@ -553,5 +555,23 @@ struct ELVStarterPackTests {
         ])
         let folded = assembleMetas(bigEndian, url: url)
         #expect(folded.fields["label"] == .text("COIN DE RUE bakery and cafe"))
+
+        // The page's og:image is the place's photo only when Google serves
+        // one (a googleusercontent photo); the product icon and static-map
+        // fallbacks of a photo-less place are refused rather than shown as
+        // the place's picture.
+        let photo = try #require(URL(string: "https://lh3.googleusercontent.com/p/AF1QipExample=w900-h900-k-no-p"))
+        let withPhoto = assembleMetas(ELVDocument(metas: ["og:title": "Benu · Restaurant", "og:image": photo.absoluteString]), url: url)
+        #expect(withPhoto.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+        let iconOnly = assembleMetas(
+            ELVDocument(metas: ["og:title": "Benu · Restaurant", "og:image": "//www.google.com/maps/about/images/icons/maps_512dp.png"]),
+            url: url
+        )
+        #expect(iconOnly.fields["image"] == nil)
+        let staticMap = assembleMetas(
+            ELVDocument(metas: ["og:title": "Benu · Restaurant", "og:image": "https://maps.google.com/maps/api/staticmap?center=1,2&zoom=15"]),
+            url: url
+        )
+        #expect(staticMap.fields["image"] == nil)
     }
 }

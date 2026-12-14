@@ -118,6 +118,15 @@
 /// map of optional `$field.x?` references, so the walk runs one search.
 /// `gmaps.share` claims the bare `/` and `/maps` paths on any
 /// `maps.google.*` host and renders only while the URL carried no pin.
+///
+/// The 2026-10-31 pass (packVersion `2026.10.31-starter.1`): the Google
+/// place sources read the page's `og:image` as `image`, kept only when it
+/// is a place photo (a `googleusercontent.com` host; the product icon and
+/// static-map fallbacks Google serves for a photo-less place are refused by
+/// the regex rung, so a record never carries a logo as its picture), and
+/// the meta classifier gains a `shopping` category (shop / store / market /
+/// mall types) between food and attraction, so a department store or a
+/// drugstore is a shopping stop while a coffee shop stays food.
 /// Trails move to `trail.statsFromText@3` over a dom step's rendered
 /// regions (an unanchored body never contributes) with `trail.locality@1`;
 /// the dom rung also fires while any stat is missing (`trailThin`). The
@@ -184,130 +193,332 @@ let starterTravelMapsJSON = """
       "id": "gmaps.place",
       "title": "Google Maps",
       "kind": "place",
-      "match": { "brand": ["google"], "path": "/maps/**", "priority": 100 },
-      "fetch": { "mode": "composite", "steps": [
-        { "mode": "none" },
-        { "mode": "http", "ua": "crawler", "url": "{origin}", "fields": [
-          { "name": "metaNameRaw", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "name" }] },
-          { "name": "metaName", "candidates": [
-            { "from": { "native": "place.littleEndianLabel@1", "input": { "label": "$field.metaNameRaw" } }, "select": "label",
-              "pipe": [{ "split": "," }, "first", "trim"] }
-          ]},
-          { "name": "address", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "address" }] },
-          { "name": "locality", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "locality" }] },
-          { "name": "placeType", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "type" }] },
-          { "name": "category", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "category" }] },
-          { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] }
-        ]}
-      ]},
+      "match": {"brand": ["google"], "path": "/maps/**", "priority": 100},
+      "fetch": {
+        "mode": "composite",
+        "steps": [
+          {"mode": "none"},
+          {
+            "mode": "http",
+            "ua": "crawler",
+            "url": "{origin}",
+            "fields": [
+              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
+              {
+                "name": "metaName",
+                "candidates": [
+                  {
+                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
+                    "select": "label",
+                    "pipe": [{"split": ","}, "first", "trim"]
+                  }
+                ]
+              },
+              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
+              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
+              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
+              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
+              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
+              {
+                "name": "image",
+                "candidates": [
+                  {
+                    "from": {"meta": "og:image"},
+                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
+                    "as": "image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "mode": "http",
+            "ua": "desktopSafari",
+            "url": "{origin}",
+            "fields": [
+              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
+              {
+                "name": "metaName",
+                "candidates": [
+                  {
+                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
+                    "select": "label",
+                    "pipe": [{"split": ","}, "first", "trim"]
+                  }
+                ]
+              },
+              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
+              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
+              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
+              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
+              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
+              {
+                "name": "image",
+                "candidates": [
+                  {
+                    "from": {"meta": "og:image"},
+                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
+                    "as": "image"
+                  }
+                ]
+              }
+            ],
+            "when": {"missingAny": ["metaName", "image"]}
+          }
+        ]
+      },
       "fields": [
-        { "name": "externalId", "candidates": [
-          { "from": { "urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)" } },
-          { "from": { "urlQuery": "ftid" } }
-        ]},
-        { "name": "title", "candidates": [
-          { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
-          { "from": { "paste": "label" } }
-        ]},
-        { "name": "locality", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "locality" }] },
-        { "name": "geo", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" }] },
-        { "name": "viewport", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" }] }
+        {"name": "externalId", "candidates": [{"from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"from": {"urlQuery": "ftid"}}]},
+        {"name": "title", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "name"}, {"from": {"paste": "label"}}]},
+        {"name": "locality", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "locality"}]},
+        {"name": "geo", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "geo"}]},
+        {"name": "viewport", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "viewportGeo"}]}
       ],
-      "label": ["title", "metaName"],
-      "identities": [
-        { "ns": "gmaps.feature", "from": { "urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)" } },
-        { "ns": "gmaps.feature", "from": { "urlQuery": "ftid" } }
-      ],
+      "label": ["metaName", "title"],
+      "identities": [{"ns": "gmaps.feature", "from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"ns": "gmaps.feature", "from": {"urlQuery": "ftid"}}],
       "requires": ["native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1", "native:maps.classifyMetaSegments@1", "native:place.littleEndianLabel@1"],
       "examples": [
-        { "input": "https://www.google.com/maps/place/Jenny+Lake/@43.7904,-110.7624,15z/data=!8m2!3d43.7904!4d-110.7624", "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
-        { "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
-          "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
-        { "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
-          "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } }
+        {
+          "input": "https://www.google.com/maps/place/Jenny+Lake/@43.7904,-110.7624,15z/data=!8m2!3d43.7904!4d-110.7624",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        },
+        {
+          "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        },
+        {
+          "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        }
       ]
     },
     {
       "id": "gmaps.place.mapkit",
       "title": "Google Maps",
       "kind": "place",
-      "match": { "brand": ["google"], "path": "/maps/**", "priority": 110 },
-      "fetch": { "mode": "composite", "steps": [
-        { "mode": "none" },
-        { "mode": "http", "ua": "crawler", "url": "{origin}", "fields": [
-          { "name": "metaNameRaw", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "name" }] },
-          { "name": "metaName", "candidates": [
-            { "from": { "native": "place.littleEndianLabel@1", "input": { "label": "$field.metaNameRaw" } }, "select": "label",
-              "pipe": [{ "split": "," }, "first", "trim"] }
-          ]},
-          { "name": "address", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "address" }] },
-          { "name": "locality", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "locality" }] },
-          { "name": "placeType", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "type" }] },
-          { "name": "category", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "category" }] },
-          { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] }
-        ]}
-      ]},
+      "match": {"brand": ["google"], "path": "/maps/**", "priority": 110},
+      "fetch": {
+        "mode": "composite",
+        "steps": [
+          {"mode": "none"},
+          {
+            "mode": "http",
+            "ua": "crawler",
+            "url": "{origin}",
+            "fields": [
+              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
+              {
+                "name": "metaName",
+                "candidates": [
+                  {
+                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
+                    "select": "label",
+                    "pipe": [{"split": ","}, "first", "trim"]
+                  }
+                ]
+              },
+              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
+              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
+              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
+              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
+              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
+              {
+                "name": "image",
+                "candidates": [
+                  {
+                    "from": {"meta": "og:image"},
+                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
+                    "as": "image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "mode": "dom",
+            "ua": "desktopSafari",
+            "url": "{origin}",
+            "fields": [
+              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
+              {
+                "name": "metaName",
+                "candidates": [
+                  {
+                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
+                    "select": "label",
+                    "pipe": [{"split": ","}, "first", "trim"]
+                  }
+                ]
+              },
+              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
+              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
+              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
+              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
+              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
+              {
+                "name": "image",
+                "candidates": [
+                  {
+                    "from": {"meta": "og:image"},
+                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
+                    "as": "image"
+                  }
+                ]
+              }
+            ],
+            "when": {"missingAny": ["metaName", "image"]},
+            "settle": {"signals": ["og:title"], "maxPolls": 3, "pollSeconds": 1}
+          }
+        ]
+      },
       "fields": [
-        { "name": "externalId", "candidates": [
-          { "from": { "urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)" } },
-          { "from": { "urlQuery": "ftid" } }
-        ]},
-        { "name": "title", "candidates": [
-          { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
-          { "from": { "paste": "label" } }
-        ]},
-        { "name": "urlLocality", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "locality" }] },
-        { "name": "pinLat", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "lat" }] },
-        { "name": "pinLng", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "lng" }] },
-        { "name": "viewportLat", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLat" }] },
-        { "name": "viewportLng", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLng" }] },
-        { "name": "locality", "candidates": [
-          { "from": { "field": "urlLocality" } },
-          { "from": { "native": "place.mapKitLookup@2", "input": {
-              "name": "$field.title", "locality": "$field.urlLocality?",
-              "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-            } }, "select": "locality" }
-        ]},
-        { "name": "address", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
-            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-          } }, "select": "address" }] },
-        { "name": "phone", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
-            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-          } }, "select": "phone" }] },
-        { "name": "poiCategory", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
-            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-          } }, "select": "category" }] },
-        { "name": "geo", "candidates": [
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" },
-          { "from": { "native": "place.mapKitLookup@2", "input": {
-              "name": "$field.title", "locality": "$field.urlLocality?",
-              "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-            } }, "select": "geo" }
-        ]},
-        { "name": "geoOrigin", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
-            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
-          } }, "select": "origin" }] },
-        { "name": "viewport", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" }] }
+        {"name": "externalId", "candidates": [{"from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"from": {"urlQuery": "ftid"}}]},
+        {"name": "title", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "name"}, {"from": {"paste": "label"}}]},
+        {"name": "urlLocality", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "locality"}]},
+        {"name": "pinLat", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "lat"}]},
+        {"name": "pinLng", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "lng"}]},
+        {"name": "viewportLat", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "viewportLat"}]},
+        {"name": "viewportLng", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "viewportLng"}]},
+        {
+          "name": "locality",
+          "candidates": [
+            {"from": {"field": "urlLocality"}},
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "locality"
+            }
+          ]
+        },
+        {
+          "name": "address",
+          "candidates": [
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "address"
+            }
+          ]
+        },
+        {
+          "name": "phone",
+          "candidates": [
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "phone"
+            }
+          ]
+        },
+        {
+          "name": "poiCategory",
+          "candidates": [
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "category"
+            }
+          ]
+        },
+        {
+          "name": "geo",
+          "candidates": [
+            {"from": {"native": "maps.pinCoordinate@1"}, "select": "geo"},
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "geo"
+            }
+          ]
+        },
+        {
+          "name": "geoOrigin",
+          "candidates": [
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "origin"
+            }
+          ]
+        },
+        {"name": "viewport", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "viewportGeo"}]}
       ],
-      "label": ["title", "metaName"],
-      "identities": [
-        { "ns": "gmaps.feature", "from": { "urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)" } },
-        { "ns": "gmaps.feature", "from": { "urlQuery": "ftid" } }
-      ],
+      "label": ["metaName", "title"],
+      "identities": [{"ns": "gmaps.feature", "from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"ns": "gmaps.feature", "from": {"urlQuery": "ftid"}}],
       "requires": [
-        "native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1", "native:maps.classifyMetaSegments@1",
-        "native:place.littleEndianLabel@1", "native:place.mapKitLookup@2"
+        "native:maps.pinCoordinate@1",
+        "native:maps.splitPlaceLabel@1",
+        "native:maps.classifyMetaSegments@1",
+        "native:place.littleEndianLabel@1",
+        "native:place.mapKitLookup@2"
       ],
       "examples": [
-        { "input": "https://www.google.com/maps/place/Jenny+Lake/@43.7904,-110.7624,15z/data=!8m2!3d43.7904!4d-110.7624", "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
-        { "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
-          "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
-        { "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
-          "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } }
+        {
+          "input": "https://www.google.com/maps/place/Jenny+Lake/@43.7904,-110.7624,15z/data=!8m2!3d43.7904!4d-110.7624",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        },
+        {
+          "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        },
+        {
+          "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+        }
       ]
     },
     {
@@ -318,7 +529,7 @@ let starterTravelMapsJSON = """
       "use": ["gmapsMetas"],
       "fetch": { "mode": "composite", "steps": [
         { "mode": "none" },
-        { "mode": "dom", "ua": "desktopSafari", "when": { "missingAny": ["geo"] },
+        { "mode": "dom", "ua": "desktopSafari", "when": { "missingAny": ["geo", "image"] },
           "settle": { "signals": ["h1", "og:title"], "pollSeconds": 1, "maxPolls": 20 },
           "captureCanonical": { "until": { "urlRegex": "/maps/place/.*!3d-?[0-9.]+!4d-?[0-9.]+" }, "maxPolls": 20 } }
       ]},
@@ -370,6 +581,7 @@ let starterTravelMapsJSON = """
       "match": { "host": ["maps.apple.com", "maps.apple"], "path": "/**", "priority": 90 },
       "fetch": { "mode": "none" },
       "fields": [
+        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
         { "name": "externalId", "candidates": [{ "from": { "urlQuery": "place-id" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
@@ -398,6 +610,7 @@ let starterTravelMapsJSON = """
       "match": { "host": ["maps.apple.com"], "path": "/**", "priority": 100 },
       "fetch": { "mode": "none" },
       "fields": [
+        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
         { "name": "externalId", "candidates": [{ "from": { "urlQuery": "place-id" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
@@ -455,6 +668,7 @@ let starterTravelMapsJSON = """
       "match": { "scheme": ["maps"], "priority": 100 },
       "fetch": { "mode": "none" },
       "fields": [
+        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
           { "from": { "paste": "label" } }
@@ -932,6 +1146,136 @@ let starterLodgingToursJSON = """
         { "input": "https://www.klook.com/zh-CN/activity/2115-taipei-101-observatory/", "expect": { "kind": "activity", "nonEmpty": ["title"] } }
       ]
     },
+{
+  "id": "tabelog.restaurant",
+  "title": "Tabelog",
+  "kind": "food",
+  "match": {
+    "host": [
+      "tabelog.com"
+    ],
+    "path": "/**",
+    "priority": 110
+  },
+  "use": [
+    "placePage",
+    "placeNode",
+    "ogCore"
+  ],
+  "fields": [
+    {
+      "name": "title",
+      "candidates": [
+        {
+          "from": {
+            "native": "jsonld.bestPlaceNode@1"
+          },
+          "select": "name"
+        },
+        {
+          "from": {
+            "meta": "og:title"
+          },
+          "pipe": [
+            {
+              "regexReplace": [
+                "\\\\s*[-|｜]\\\\s*(?:Tabelog|食べログ).*$",
+                ""
+              ]
+            },
+            "trim"
+          ]
+        },
+        {
+          "from": {
+            "paste": "label"
+          }
+        }
+      ]
+    },
+    {
+      "name": "brand",
+      "candidates": [
+        {
+          "from": {
+            "urlRegex": "^https?://[^/]*tabelog[.]com"
+          },
+          "pipe": [
+            {
+              "regexReplace": [
+                "^.*$",
+                "Tabelog"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "label": [
+    "title"
+  ],
+  "examples": [
+    {
+      "input": "https://tabelog.com/en/tokyo/A1301/A130101/13002251/",
+      "expect": {
+        "kind": "food",
+        "nonEmpty": [
+          "title"
+        ]
+      }
+    },
+    {
+      "input": "https://tabelog.com/tokyo/A1301/A130101/13002251/",
+      "expect": {
+        "kind": "food",
+        "nonEmpty": [
+          "title"
+        ]
+      }
+    }
+  ]
+},
+{
+  "id": "dianping.place",
+  "title": "大众点评",
+  "kind": "place",
+  "match": {
+    "host": [
+      "dianping.com"
+    ],
+    "path": "/**",
+    "priority": 110
+  },
+  "fetch": {
+    "mode": "none"
+  },
+  "fields": [
+    {
+      "name": "title",
+      "candidates": [
+        {
+          "from": {
+            "paste": "title"
+          },
+          "pipe": [
+            {
+              "regexReplace": [
+                "^【(.*?)】.*$",
+                "$1"
+              ]
+            },
+            "trim"
+          ]
+        }
+      ]
+    }
+  ],
+  "label": [
+    "title"
+  ],
+  "examples": []
+},
     {
       "id": "dining.reservations",
       "title": "Restaurant reservations",

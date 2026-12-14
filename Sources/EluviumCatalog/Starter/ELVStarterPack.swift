@@ -258,7 +258,7 @@ private let starterPackPrologueJSON = """
 {
   "schemaVersion": 1,
   "schemaMinor": 5,
-  "packVersion": "2026.10.13-starter.1",
+  "packVersion": "2026.10.31-starter.1",
   "strongNamespaces": [
     "gmaps.feature", "applemaps.place", "komoot.tour",
     "x.tweet", "spotify", "applemusic.album", "applemusic.song", "xiaoyuzhou.podcast", "xiaoyuzhou.episode",
@@ -306,7 +306,12 @@ private let starterPackPrologueJSON = """
         { "name": "address", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "address" }] },
         { "name": "placeType", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "type" }] },
         { "name": "category", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "category" }] },
-        { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] }
+        { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] },
+        { "name": "image", "candidates": [
+          { "from": { "meta": "og:image" },
+            "pipe": ["resolveURL", { "regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""] }],
+            "as": "image" }
+        ]}
       ]
     },
     "trailStats": {

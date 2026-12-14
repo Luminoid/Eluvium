@@ -188,7 +188,9 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         // sits inside the watchdog too, not just the poll loop.
         let deadline = start + .seconds(watchdogSeconds)
         navigationGate.beginRender()
-        let navigation = webView.load(URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: watchdogSeconds))
+        var localizedRequest = URLRequest(url: ELVRequestLocalization.url(request.url), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: watchdogSeconds)
+        localizedRequest.setValue(ELVRequestLocalization.language, forHTTPHeaderField: "Accept-Language")
+        let navigation = webView.load(localizedRequest)
         navigationGate.expect(navigation)
 
         // The settle budget measures the page settling, not WebKit starting
