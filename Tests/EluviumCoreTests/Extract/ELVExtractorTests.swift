@@ -372,7 +372,7 @@ struct ELVNativeOpMemoTests {
 @Suite("Document regex input")
 struct ELVDocumentRegexInputTests {
     @Test
-    func `textRegex reads text before html, and a reassigned text replaces the cached input`() {
+    func `textRegex prefers text and invalidates the cached input when text or HTML changes`() {
         let field = [ELVFieldSpec(name: "v", candidates: [ELVCandidate(from: .textRegex("value=(\\w+)"))])]
         var document = ELVDocument(text: "value=first", html: "<p>value=html</p>")
         #expect(ELVExtractor.extract(fields: field, context: ELVExtractionContext(document: document)).values["v"] == .text("first"))
@@ -380,6 +380,10 @@ struct ELVDocumentRegexInputTests {
         #expect(ELVExtractor.extract(fields: field, context: ELVExtractionContext(document: document)).values["v"] == .text("second"))
         document.text = nil
         #expect(ELVExtractor.extract(fields: field, context: ELVExtractionContext(document: document)).values["v"] == .text("html"))
+        let previous = document
+        document.html = "<p>value=revised</p>"
+        #expect(ELVExtractor.extract(fields: field, context: ELVExtractionContext(document: document)).values["v"] == .text("revised"))
+        #expect(ELVExtractor.extract(fields: field, context: ELVExtractionContext(document: previous)).values["v"] == .text("html"))
         // Equality ignores what a copy happened to cache.
         #expect(ELVDocument(text: "a") == ELVDocument(text: "a"))
     }

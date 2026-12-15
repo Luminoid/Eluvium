@@ -8,15 +8,24 @@ import Foundation
 /// and bounds. Results land in `cssResults` under `key` (e.g. `@h1`), a
 /// prefix no CSS selector produces.
 public enum ELVDOMRegion: String, Sendable, CaseIterable {
+    /// The first level-one heading's visible text.
     case h1
+    /// The heading and surrounding text near the top of the page.
     case header
+    /// A bounded excerpt of visible page text.
     case body
+    /// The heading of a single place's map panel.
     case mapHeading
+    /// The street address displayed in a place's map panel.
     case mapAddress
+    /// The image source for a place's main map photo.
     case mapPhoto
+    /// The address displayed on a hotel detail page.
     case hotelAddress
+    /// The image source for a hotel photo.
     case hotelPhoto
 
+    /// The region's entry in `ELVDocument.cssResults`, such as `@mapAddress`.
     public var key: String {
         "@" + rawValue
     }

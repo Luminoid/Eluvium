@@ -2,8 +2,10 @@ import Foundation
 
 /// What a full pipeline run would still add to a preview.
 public struct ELVPreviewPending: OptionSet, Sendable, Hashable {
+    /// The bit mask of pending work.
     public let rawValue: Int
 
+    /// Creates a set of pending operations from its bit mask.
     public init(rawValue: Int) {
         self.rawValue = rawValue
     }
@@ -12,8 +14,8 @@ public struct ELVPreviewPending: OptionSet, Sendable, Hashable {
     public static let redirect = Self(rawValue: 1 << 0)
     /// A fetch step (http, json, feed, dom) would run.
     public static let fetch = Self(rawValue: 1 << 1)
-    /// An async platform lookup (MapKit) would fill a field the preview
-    /// could not.
+    /// An async platform lookup can fill a missing field or replace a
+    /// lower-priority offline value.
     public static let platformLookup = Self(rawValue: 1 << 2)
     /// No source recognized the link; a generic floor would fetch it.
     public static let floor = Self(rawValue: 1 << 3)
@@ -34,8 +36,11 @@ public struct ELVPreview: Sendable, Equatable {
     /// short host (`abnb.me` → `airbnb.lodging`); `record` is that source's
     /// URL-only reading.
     public var provisionalSourceId: String?
+    /// Work still available to a full run. An empty set means the preview is complete.
     public var pending: ELVPreviewPending
 
+    /// Pairs an offline record with the recognized source, an optional
+    /// redirect hint, and the work remaining for the pipeline.
     public init(record: ELVRecord, sourceId: String?, provisionalSourceId: String? = nil, pending: ELVPreviewPending) {
         self.record = record
         self.sourceId = sourceId
@@ -105,54 +110,30 @@ public extension ELVLoadedPack {
 
         var extracted = ELVExtractor.FieldResult()
         var didProduce = false
-        var index = 0
-        while index < steps.count, steps[index].mode == ELVFetchModes.none {
-            let step = steps[index]
-            index += 1
-            guard step.permits(url: canonical, didProduce: didProduce, lastStatus: 200, extracted: extracted.values, brand: source.title) else { continue }
-            let stepResult = ELVExtractor.extract(fields: step.fields ?? source.fields, context: context)
-            extracted = didProduce ? Self.fillEmpty(extracted, with: stepResult) : stepResult
-            didProduce = true
-        }
-        if !didProduce {
-            // A source that fetches first still has URL- and paste-borne
-            // candidates (a slug title, a share name); its page candidates
-            // miss over the empty document.
-            extracted = ELVExtractor.extract(fields: source.fields, context: context)
-        }
-
         var pending: ELVPreviewPending = []
-        let fetchModes = capabilities.fetchModes
-        let wouldFetch = steps[index...].contains { step in
-            step.mode != ELVFetchModes.none && fetchModes.contains(step.mode)
-                && step.permits(url: canonical, didProduce: didProduce, lastStatus: 200, extracted: extracted.values, brand: source.title)
-        }
-        if wouldFetch { pending.insert(.fetch) }
-        if hasPendingLookup(fields: source.fields, extracted: extracted, context: context) {
-            pending.insert(.platformLookup)
+        for step in steps {
+            let fetch = step.mode != ELVFetchModes.none
+            guard !fetch || capabilities.fetchModes.contains(step.mode),
+                  step.permits(url: canonical, didProduce: didProduce, lastStatus: didProduce ? 200 : 0, extracted: extracted.values, brand: source.title)
+            else { continue }
+            if fetch {
+                pending.insert(.fetch)
+                // A fetch-first source can still read the URL and paste
+                // over an empty document. Otherwise keep its offline steps.
+                if didProduce { break }
+            }
+            let stepResult = ELVExtractor.extract(fields: step.fields ?? source.fields, context: context) {
+                pending.insert(.platformLookup)
+            }
+            extracted = didProduce ? Self.fillEmpty(extracted, with: stepResult) : stepResult
+            if fetch { break }
+            didProduce = true
         }
 
         var enriched = context
         enriched.fields = extracted.values
         let record = ELVAssembler.assemble(source: source, context: enriched, preExtracted: extracted)
         return (record, pending)
-    }
-
-    /// Whether some unfilled field has an async-only op candidate whose
-    /// inputs already resolve: the lookup a full run would await.
-    private func hasPendingLookup(fields: [ELVFieldSpec], extracted: ELVExtractor.FieldResult, context: ELVExtractionContext) -> Bool {
-        var context = context
-        context.fields = extracted.values
-        for field in fields where extracted.values[field.name] == nil {
-            for candidate in field.candidates {
-                guard case let .native(op, input) = candidate.from,
-                      ELVNativeOps.lookup(op) == nil, ELVNativeOps.lookupAsync(op) != nil,
-                      ELVExtractor.resolveNativeInputs(input, context: context) != nil
-                else { continue }
-                return true
-            }
-        }
-        return false
     }
 
     /// An unrecognized link: a card labeled by its host (`www.` dropped),

@@ -47,10 +47,10 @@ public enum ELVSelector: Sendable, Equatable {
     case field(String)
     /// A registered native op, `name@version`, with named inputs.
     case native(op: String, input: [String: String])
-    /// A value from the paste the input came from (schemaMinor 5): `label`
-    /// (the "<name> on <Brand>" share name), `title` (the whole lead-in),
-    /// `leading`, or `text` (the blurb). A bare-URL input has no paste, so
-    /// the candidate simply doesn't produce.
+    /// Reads shared text in schema minor 5. Use `label` for a name marked
+    /// with the source brand, `title` for a shortened title, `leading` for
+    /// the full lead-in, or `text` for the blurb without the URL.
+    /// A bare URL supplies none of these values.
     case paste(String)
     /// A selector this binary does not understand. Evaluates to nothing.
     case unsupported(key: String)

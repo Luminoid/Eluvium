@@ -7,10 +7,14 @@ public enum ELVRequestLocalization {
     /// and parsing. Concurrent runs keep the host app's chosen language.
     @TaskLocal package static var requestedLanguage: String?
 
+    /// The current request's language identifier. Defaults to the app's preferred
+    /// localization, then the user's preferred language, then English.
     public static var language: String {
         requestedLanguage ?? Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first ?? "en"
     }
 
+    /// Returns the request URL for the given language. Links without a supported
+    /// localized form pass through unchanged. Keep the original URL for sharing.
     public static func url(_ url: URL, language: String = language) -> URL {
         if let path = tabelogRestaurantPath(url), var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             let locale = Locale.Language(identifier: language)

@@ -24,11 +24,14 @@ public struct ELVGeocodedPlace: Sendable, Equatable {
     /// `localitySubtitle`'s stand-in for a place outside any city (a lake,
     /// a trailhead), so it reads "Teton County, WY" rather than "WY".
     public var county: String?
+    /// The ISO country code reported by the search backend, when available.
     public var isoCountryCode: String?
     /// Raw MapKit identifier, subject to a stricter match before it can
     /// select a place page. Address geocodes never supply this identifier.
     var placeID: String?
 
+    /// Creates a candidate from a named point and optional place details.
+    /// Supply `locality`, `county`, and `region` to populate `localitySubtitle`.
     public init(
         name: String, latitude: Double, longitude: Double, address: String? = nil, locality: String? = nil,
         phone: String? = nil, category: String? = nil, region: String? = nil, county: String? = nil, isoCountryCode: String? = nil
@@ -264,8 +267,16 @@ public enum ELVPlaceLookupGuards {
 
 /// The MapKit backend: MKLocalSearch with the anchor as a region bias.
 public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceSearching {
+    /// Keep system I/O separate from request construction and error handling.
+    var searchItems: @Sendable (MKLocalSearch.Request) async throws -> [MKMapItem] = { request in
+        try await MKLocalSearch(request: request).start().mapItems
+    }
+
+    /// Creates a search backend that uses MapKit.
     public init() {}
 
+    /// Searches for addresses, points of interest, and physical features.
+    /// When supplied, `near` and `radiusMeters` bias the results.
     public func search(_ query: String, near: ELVAnchorLadder.Point?, radiusMeters: Double) async throws -> [ELVGeocodedPlace] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
@@ -277,12 +288,12 @@ public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceS
                 longitudinalMeters: radiusMeters * 2
             )
         }
-        return try await places(from: MKLocalSearch(request: request))
+        return try await places(from: request)
     }
 
     func nearby(_ name: String, at pin: ELVAnchorLadder.Point, radiusMeters: Double) async throws -> [ELVGeocodedPlace] {
         let request = Self.nearbyRequest(name, at: pin, radiusMeters: radiusMeters)
-        return try await places(from: MKLocalSearch(request: request))
+        return try await places(from: request)
     }
 
     /// A spatial POI listing can be unavailable even when named searches
@@ -296,16 +307,14 @@ public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceS
         return request
     }
 
-    private func places(from search: MKLocalSearch) async throws -> [ELVGeocodedPlace] {
-        let response: MKLocalSearch.Response
+    private func places(from request: MKLocalSearch.Request) async throws -> [ELVGeocodedPlace] {
         do {
-            response = try await search.start()
+            return try await searchItems(request).compactMap(Self.place)
         } catch let error as MKError where error.code == .placemarkNotFound {
             // MapKit reports an empty answer as an error; the resolver must
             // see "no results", not "MapKit failed".
             return []
         }
-        return response.mapItems.compactMap(Self.place)
     }
 
     func identified(_ id: String) async throws -> ELVGeocodedPlace? {
@@ -349,8 +358,8 @@ public struct ELVPlaceResolver: Sendable {
         public var origin: ELVAnchorLadder.Origin?
         /// The matched place's metadata, nil when no search match passed.
         public var place: ELVGeocodedPlace?
-        /// A reverse-geocoded "City, Region" for the anchor, filled only by
-        /// `lookup` when nothing matched and the link carried no locality.
+        /// A reverse-geocoded subtitle for an unmatched URL pin when the
+        /// link provides a street address or no locality.
         public var reverseLocality: String?
         /// Country from a geocode or an explicit country in the shared address.
         var anchorCountryCode: String?
@@ -401,25 +410,19 @@ public struct ELVPlaceResolver: Sendable {
         return nil
     }
 
-    /// The `place.mapKitLookup@2` resolution: an anchored search, with
-    /// one narrower name search on a missed URL pin within the same deadline.
+    /// Searches for a place by name, using a pin, street address, or viewport
+    /// to narrow the results when available.
     ///
     /// - A URL pin anchors the search and the match must sit within
     ///   `policy.pinMeters` of it.
-    /// - With no pin and a street-address `locality` (the coordinate-free
-    ///   `?q=name, address` share), the address is forward-geocoded through
-    ///   `geocoder` into an anchor (`ELVAddressAnchor.isPlausible` vetoes a
-    ///   junk geocode). The match must sit within `policy.addressMeters` of
-    ///   it, and on a miss the anchor itself is the pin. No valid anchor
-    ///   means no search: an unanchored search gambles on a same-named
-    ///   place anywhere, and a known address that won't geocode is exactly
-    ///   that gamble.
-    /// - A viewport only biases the search: its match fills metadata within
-    ///   `policy.pinMeters` but never the pin.
+    /// - Without a pin, a street address in `locality` requires a valid
+    ///   result from `geocoder` before a search can run. If no place matches
+    ///   within `policy.addressMeters`, the result retains the geocoded pin.
+    /// - A viewport can supply metadata within `policy.pinMeters` only.
     /// - With no anchor, only one unambiguous matching name can supply metadata.
     ///
-    /// On a miss with a trusted anchor, `geocoder` reverse-geocodes the anchor
-    /// for the locality the link lacked.
+    /// On a missed URL pin, `geocoder` can supply a locality subtitle when
+    /// the link provides a street address or no locality.
     public func lookup(
         name: String,
         locality: String?,

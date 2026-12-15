@@ -97,9 +97,8 @@ public struct ELVIdentitySpec: Sendable, Decodable, Equatable {
     }
 }
 
-/// One example input with its shallow expectation: resolved kind plus
-/// a few key fields non-empty — deliberately not full golden output, so
-/// examples survive cosmetic site changes.
+/// An example input with expectations for the resulting record's kind,
+/// fields, and child collections.
 public struct ELVExample: Sendable, Decodable, Equatable {
     public var input: String
     public var expectedKind: String?
@@ -115,6 +114,8 @@ public struct ELVExample: Sendable, Decodable, Equatable {
     /// Fields the input must leave unset, including dates omitted from a share.
     public var expectedAbsent: [String]
 
+    /// Creates an example with optional expectations. Use `expectedNonEmpty`
+    /// alongside `expectedTextIfPresent` to require the field as well.
     public init(
         input: String,
         expectedKind: String? = nil,
@@ -277,6 +278,9 @@ public struct ELVSource: Sendable, Decodable, Equatable {
     /// preview can show the brand and kind before the chase runs.
     public var previewAs: [String: String]
 
+    /// Defines how to recognize and extract a record. `label` ranks the
+    /// fields used for its display name. Redirectors can map hosts to
+    /// provisional source IDs in `previewAs`.
     public init(
         id: String,
         title: String? = nil,

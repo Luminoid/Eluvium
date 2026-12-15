@@ -7,11 +7,16 @@ import Foundation
 /// `native:place.mapKitLookup` or `native:geo.anchorLadder` — capability
 /// gating, not half-working.
 public enum ELVPlacesOps {
+    /// Registers the place operations without a separate geocoding service.
+    public static func register(searcher: any ELVPlaceSearching = ELVMapKitPlaceSearch()) {
+        register(searcher: searcher, geocoder: nil)
+    }
+
     /// `searcher` is injectable for tests; production uses MapKit.
     /// `geocoder` serves `place.mapKitLookup@2`'s address anchor and
     /// locality backfill; without one that rung never anchors (no valid
     /// anchor, no pin).
-    public static func register(searcher: any ELVPlaceSearching = ELVMapKitPlaceSearch(), geocoder: (any ELVGeocoding)? = nil) {
+    public static func register(searcher: any ELVPlaceSearching = ELVMapKitPlaceSearch(), geocoder: (any ELVGeocoding)?) {
         registerAnchorLadder()
         registerMapKitLookup(searcher: searcher)
         registerMapKitLookupV2(searcher: searcher, geocoder: geocoder)

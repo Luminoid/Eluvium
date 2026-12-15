@@ -9,15 +9,23 @@
 >
 > *Eluvium*: in geology, the residue that remains in place after wind and water carry the finer material away.
 
-Eluvium is built to replace per-app scraping code (the link autofill in apps like TripDays and Petfolio) with one pipeline driven by data, not code: **recognize** (host/brand/path registry) → **fetch** (`http` / `json` / `feed` / `dom` / `none` / `archive`, with escalation triggers, per-step byte budgets, and step-scoped fields/collections for multi-endpoint sources) → **extract** (selectors + pipes + coercions over metas, JSON-LD, JSON paths, CSS) → **assemble** (records, collections with their own identity specs, cross-source identities). Packs share config through named `fragments` and `triggers`; every decoded key is executed, validated, and tested (unknown keys degrade, never error). ## Installation
+Eluvium reads shared links, feeds and archives on the device. Apps choose the sources they support, preview pasted text offline and receive richer records as the network request progresses. A pack defines which links match, how to fetch them and how to assemble fields and collections. Shared `fragments` and `triggers` keep those rules reusable.
+
+## Installation
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Luminoid/Eluvium.git", from: "0.1.0"),
+    .package(url: "https://github.com/Luminoid/Eluvium.git", from: "0.2.0"),
 ]
 ```
 
-## Libraries — import only what you need
+### Upgrading from 0.1.0
+
+The bundled catalog uses pack schema 1.5. Re-run `eluvium curate` to refresh any embedded subsets. Older packs remain readable. If you switch exhaustively over `ELVSelector`, handle the new `.paste` case. Calls to initializers with added default arguments still work. If you store an initializer as a function value, use an explicit closure to select the arguments you need.
+
+Reddit community URLs now return offline link records. For other changes, see the [0.2.0 changelog](CHANGELOG.md#020---2026-12-15).
+
+## Libraries
 
 Each concern is its own library product; a consumer links exactly the layers it uses and nothing more (a Core-only consumer pulls no networking, no WebKit, no MapKit, no UIKit).
 
@@ -40,7 +48,9 @@ Native ops register per module, **before** the first pack load; a binary that sk
 ELVNetOps.register()      // shortlink.expand: required for redirector sources
 ELVPlacesOps.register()   // place.mapKitLookup, geo.anchorLadder (pass geocoder: for the address anchor)
 let pack = try ELVStarterPack.load(capabilities: .init(fetchModes: ["http", "json", "feed", "dom", "archive"], binaryVersion: ELVBinary.version))
-let pipeline = ELVPipeline(pack: pack, domRenderer: ELVWebViewRenderer())  // renderer optional
+let renderer = ELVWebViewRenderer()  // Optional. Create on the main actor.
+let pipeline = ELVPipeline(pack: pack, domRenderer: renderer)
+let session = ELVIngestSession(pack: pack, domRenderer: renderer, pinPolicy: .completeOnly)
 ```
 
 An identity graph built over that pack's records takes the pack's strong namespaces too, so records from different sources that share a stable id (an eBird species code, an IMDb id, an iNaturalist taxon) link: `var index = ELVEntityIndex(); index.addStrongNamespaces(pack.strongNamespaces)`.
@@ -49,7 +59,7 @@ An identity graph built over that pack's records takes the pack's strong namespa
 
 ## Pasted links
 
-A paste flow reads the text in two halves. `ELVPastedInput.parse` decides whether a title box's text is a link at all (ordinary titles like "Dinner at 7" or "Dinner.at" never are) and lifts the link out of a share blurb. The pack's offline `preview` then answers at once, with no network; `run` (or an `ELVIngestSession`'s `ingest`) does the rest when `needsFullRun` says there is more:
+Use `ELVPastedInput.parse` for a title field that might contain an ordinary title or a link inside shared text. Use `ELVPastedInput.link` for a dedicated URL field. The preview reads the text and URL synchronously. If `needsFullRun` is true, the session can supply additional fields.
 
 ```swift
 guard let input = ELVPastedInput.parse(text, policy: pack.pastePolicy) else { return }   // not a link
@@ -61,7 +71,7 @@ if preview.needsFullRun {
 }
 ```
 
-`onUpdate` delivers provisional records as more fields become available. It can run off the main actor. Apply updates in order, ignore them after a newer paste, and use the returned result for the final state. A caller joining a session's in-flight request receives the latest provisional record first. A cache hit returns immediately. Check `run.needsRetry` to distinguish a partial fetch from a completed one.
+`onUpdate` delivers provisional records as more fields become available. It can run off the main actor. Apply updates in order, ignore them after a newer paste, and use the returned result for the final state. A caller joining a session's in-flight request receives the latest provisional record first. A cache hit returns immediately. The default session caches any result with fields or children. With `.completeOnly`, an incomplete result remains available to the caller and the next paste can retry it. Check `run.needsRetry` to identify these results.
 
 Sources with a `label` ladder put one display label on each record, page-derived names ahead of a share blurb's name, ahead of the URL slug, ahead of the brand; a label your user typed (`userLabel:`) outranks them all.
 
@@ -93,7 +103,9 @@ swift run eluvium curate --families travel --ids generic.opengraph,xiaohongshu.p
 swift run eluvium curate --ids alltrails.trail,booking.lodging,generic.opengraph -o AppSources.swift
 ```
 
-The generated Swift file is a compiled-in pack holding only the chosen sources plus their fragment/trigger closure. Add it to your target and call `TripDaysSources.load(capabilities:)`. Your app then links `EluviumCore` (and the transports it uses) plus this one file, not `EluviumCatalog`, so unused sources never reach the binary. `curate` warns when a selected source needs a module you may not have linked, naming it: EluviumDOM for a `dom` step, EluviumPlaces for the MapKit and anchor-ladder ops, EluviumNet for the shortlink chase.
+The generated Swift file includes the selected sources and their referenced fragments and triggers. Add it to your app and call `TripDaysSources.load(capabilities:)`. The app links `EluviumCore` and its chosen transports, leaving `EluviumCatalog` out of the binary.
+
+`curate` reports required modules that may be missing. A required rendering step needs EluviumDOM, MapKit operations need EluviumPlaces and short links need EluviumNet. A conditional fallback can be skipped when the corresponding capability is unavailable.
 
 ## Pack trust
 

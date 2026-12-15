@@ -4,7 +4,9 @@ import Foundation
 /// One geocoder result, reduced to what the address-anchor rung and the
 /// locality backfill read.
 public struct ELVGeocodedAddress: Sendable, Equatable {
+    /// Latitude of the geocoded address in degrees.
     public var latitude: Double
+    /// Longitude of the geocoded address in degrees.
     public var longitude: Double
     /// ISO country code when the backend reports one.
     public var isoCountryCode: String?
@@ -20,6 +22,8 @@ public struct ELVGeocodedAddress: Sendable, Equatable {
         ELVCountry.code(for: isoCountryCode) ?? ELVCountry.code(for: country)
     }
 
+    /// Creates a geocoding result. Supply street or locality strings in
+    /// `echoFields` to help the resolver verify a match.
     public init(latitude: Double, longitude: Double, isoCountryCode: String? = nil, country: String? = nil, echoFields: [String?] = [], localitySubtitle: String? = nil) {
         self.latitude = latitude
         self.longitude = longitude
@@ -58,6 +62,8 @@ public struct ELVPlaceLookupPolicy: Sendable, Equatable {
     /// The search region's span around the anchor (a bias, never a filter).
     public var regionMeters: Double
 
+    /// Sets the match radii and search span in meters. Finite values are
+    /// clamped to the supported ranges and nonfinite values use the defaults.
     public init(pinMeters: Double = 50000, addressMeters: Double = 2000, regionMeters: Double = 20000) {
         self.pinMeters = Self.clamp(pinMeters, default: 50000, range: 1 ... 200_000)
         self.addressMeters = Self.clamp(addressMeters, default: 2000, range: 1 ... 5000)

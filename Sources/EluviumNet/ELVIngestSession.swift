@@ -2,21 +2,7 @@ import EluviumCore
 import Foundation
 import Synchronization
 
-/// Session-scoped ingestion over `ELVPipeline`: a per-session result cache
-/// plus in-flight coalescing ("caching and retry are policy, not
-/// accident"). A live-preview resolve and the post-save enrichment of the
-/// same pasted URL share one chase, and re-pasting a link the session
-/// already resolved returns instantly instead of redoing the fetch.
-///
-/// Cache policy: only a run that finished and gained something is
-/// pinned — failed (blocked, offline), unrecognized, and empty outcomes are
-/// deliberately never cached, so the next paste retries. Keys are the input
-/// URL after the matched source's canonicalization, derived before
-/// any fetch, so tracking-param variants share one entry while a keep-token
-/// still keys distinctly. A cache hit performs no request at all; a miss
-/// runs the full pipeline — recognition, egress policy, redirect chase —
-/// untouched.
-/// Which finished runs a session pins.
+/// Determines which completed runs a session caches.
 public enum ELVPinPolicy: Sendable, Equatable {
     /// A record that carries any field or child (the default).
     case gainedSomething
@@ -28,6 +14,9 @@ public enum ELVPinPolicy: Sendable, Equatable {
     case completeOnly
 }
 
+/// Shares an in-flight request and caches its result for repeated pastes.
+/// The cache key includes the canonical URL, share text and user label.
+/// Failed, unrecognized and empty results always allow another attempt.
 public actor ELVIngestSession {
     /// Session-lifetime bound: inputs arrive by hand (paste, share sheet),
     /// so the cap only guards a pathological session and a wholesale reset
@@ -55,7 +44,13 @@ public actor ELVIngestSession {
     /// awaiters but never pins into the fresh cache.
     private var generation = 0
 
-    public init(pack: ELVLoadedPack, fetcher: any ELVFetching = ELVHTTPFetcher(), domRenderer: (any ELVDOMRendering)? = nil, pinPolicy: ELVPinPolicy = .gainedSomething) {
+    /// Creates a session that caches results with at least one field or child.
+    public init(pack: ELVLoadedPack, fetcher: any ELVFetching = ELVHTTPFetcher(), domRenderer: (any ELVDOMRendering)? = nil) {
+        self.init(pack: pack, fetcher: fetcher, domRenderer: domRenderer, pinPolicy: .gainedSomething)
+    }
+
+    /// Creates a session with an explicit policy for caching partial results.
+    public init(pack: ELVLoadedPack, fetcher: any ELVFetching = ELVHTTPFetcher(), domRenderer: (any ELVDOMRendering)? = nil, pinPolicy: ELVPinPolicy) {
         self.pack = pack
         self.pinPolicy = pinPolicy
         pipeline = ELVPipeline(pack: pack, fetcher: fetcher, domRenderer: domRenderer)
@@ -76,7 +71,12 @@ public actor ELVIngestSession {
     /// that mints the run. A cache hit returns
     /// the original run with `trace.servedFromCache` set: the trace
     /// describes the run that produced the record, and no request left.
-    public func ingest(url: URL, progress: ELVPipeline.ProgressHandler? = nil, onUpdate: ELVPipeline.UpdateHandler? = nil) async -> ELVPipelineRun {
+    public func ingest(url: URL, progress: ELVPipeline.ProgressHandler? = nil) async -> ELVPipelineRun {
+        await ingest(url: url, progress: progress, onUpdate: nil)
+    }
+
+    /// Ingests a URL with provisional record updates. A cache hit returns directly.
+    public func ingest(url: URL, progress: ELVPipeline.ProgressHandler? = nil, onUpdate: ELVPipeline.UpdateHandler?) async -> ELVPipelineRun {
         await ingest(input: ELVPastedInput(url: url), progress: progress, onUpdate: onUpdate)
     }
 

@@ -19,6 +19,8 @@ public struct ELVPastePolicy: Sendable, Equatable {
     /// ("Mist Trail on AllTrails", "Ippudo - Yelp").
     public var labelSeparators: [String]
 
+    /// Creates a policy with a length limit in characters. Schemes and
+    /// top-level domains are normalized to lowercase.
     public init(maxLength: Int, bareHostTLDs: Set<String>, schemes: [String], labelSeparators: [String]) {
         self.maxLength = maxLength
         self.bareHostTLDs = Set(bareHostTLDs.map { $0.lowercased() })
@@ -26,6 +28,8 @@ public struct ELVPastePolicy: Sendable, Equatable {
         self.labelSeparators = labelSeparators
     }
 
+    /// Default rules for web links, common app links and shared titles.
+    /// Use `ELVLoadedPack.pastePolicy` to include the pack's own schemes.
     public static let standard = Self(
         maxLength: 8192,
         bareHostTLDs: [
@@ -45,20 +49,19 @@ public struct ELVPastePolicy: Sendable, Equatable {
 /// so the blurb reaches extraction: the name it carries, and the stats
 /// some shares spell out that the page may not serve.
 public struct ELVPastedInput: Sendable, Hashable {
-    /// The trimmed paste.
+    /// The trimmed input with common Markdown escapes removed by `parse`.
     public let text: String
-    /// The link as pasted: verbatim, except a bare host gains `https://`.
-    /// Never https-upgraded, so a host can store exactly what the user
-    /// shared.
+    /// The extracted link text. A bare host gains `https://` and an explicit
+    /// scheme is preserved.
     public let urlText: String
     /// `urlText` parsed. Recognition and fetching upgrade `http` themselves.
     public let url: URL
-    /// The text before the link in a multi-word paste, trimmed; nil for a
-    /// single-token paste or an empty lead-in.
+    /// The text before the link, or `nil` if absent. A trailing Markdown
+    /// link supplies its label when there is no preceding text.
     public let leadingText: String?
-    /// The whole paste with the link replaced by a space; nil for a
-    /// single-token paste. A share token in the URL can read as a stat
-    /// ("…?sh=7mixyz" as "7 mi"), so stats parse from this, never `text`.
+    /// The surrounding text with the URL removed, or `nil` for a bare link.
+    /// A trailing Markdown link uses `leadingText`. Parse statistics here
+    /// to avoid interpreting tokens in the URL as measurements.
     public let blurb: String?
 
     /// An input that is just a URL (a link already parsed).

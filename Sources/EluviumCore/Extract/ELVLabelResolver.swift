@@ -13,11 +13,14 @@ import Foundation
 /// whose URL names the place more reliably than its page (Maps) lists the
 /// URL field first.
 public enum ELVLabelResolver {
+    /// A display label paired with the source of its text.
     public struct Resolution: Sendable, Equatable {
+        /// The text to display as the record's name.
         public var value: String
         /// `user`, the ladder field that supplied the value, or `brand`.
         public var origin: String
 
+        /// Creates a result from a chosen label and its provenance.
         public init(value: String, origin: String) {
             self.value = value
             self.origin = origin

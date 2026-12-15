@@ -73,6 +73,69 @@ struct ELVPreviewTests {
         try #require(ELVPastedInput.parse(text))
     }
 
+    private func lookupPack(fields: String = "[]", steps: String = #"[{"mode":"none"}]"#) throws -> ELVLoadedPack {
+        ELVNativeOps.registerAsync("test.previewLookup") { _, _ in
+            Issue.record("An offline preview ran an async lookup")
+            return nil
+        }
+        let pack = """
+        {
+          "schemaVersion": 1, "schemaMinor": 5, "packVersion": "lookup-test",
+          "sources": [{
+            "id": "test.lookup", "title": "Lookup", "kind": "place", "match": {"host": ["lookup.example.org"], "path": "/**"},
+            "fetch": {"mode": "composite", "steps": \(steps)},
+            "fields": \(fields)
+          }]
+        }
+        """
+        return try ELVPackLoader.load(embedded: Data(pack.utf8), capabilities: .core)
+    }
+
+    @Test
+    func `Only permitted steps can add a scoped lookup to an offline preview`() throws {
+        let lookup = #"{"name": "address", "candidates": [{"from": {"native": "test.previewLookup@1"}}]}"#
+        let pack = try lookupPack(steps: """
+        [
+          {"mode": "none", "fields": [{"name": "title", "candidates": [{"from": {"const": "Falls"}}]}]},
+          {"mode": "none", "when": {"pathRegex": "^/detail$"}, "fields": [\(lookup)]}
+        ]
+        """)
+        let detail = try pack.preview(input("https://lookup.example.org/detail"))
+        #expect(detail.record.fields["title"] == .text("Falls"))
+        #expect(detail.pending == .platformLookup)
+        #expect(detail.needsFullRun)
+        let summary = try pack.preview(input("https://lookup.example.org/summary"))
+        #expect(!summary.needsFullRun)
+
+        let scopedOut = try lookupPack(fields: "[\(lookup)]", steps: #"[{"mode":"none","fields":[]}]"#)
+        let skipped = try scopedOut.preview(input("https://lookup.example.org/detail"))
+        #expect(skipped.sourceId == "test.lookup")
+        #expect(!skipped.needsFullRun)
+    }
+
+    @Test
+    func `A reachable lookup precedes an offline fallback but cannot replace an earlier winner`() throws {
+        let pack = try lookupPack(fields: """
+        [
+          {"name": "query", "candidates": [{"from": {"urlQuery": "q"}}]},
+          {"name": "title", "candidates": [
+            {"from": {"urlQuery": "name"}},
+            {"from": {"native": "test.previewLookup@1", "input": {"query": "$field.query"}}},
+            {"from": {"const": "Offline"}}
+          ]}
+        ]
+        """)
+        let fallback = try pack.preview(input("https://lookup.example.org/place?q=falls"))
+        #expect(fallback.record.fields["title"] == .text("Offline"))
+        #expect(fallback.pending == .platformLookup)
+        let winner = try pack.preview(input("https://lookup.example.org/place?q=falls&name=Waterfall"))
+        #expect(winner.record.fields["title"] == .text("Waterfall"))
+        #expect(!winner.needsFullRun)
+        let missing = try pack.preview(input("https://lookup.example.org/place"))
+        #expect(missing.record.fields["title"] == .text("Offline"))
+        #expect(!missing.needsFullRun)
+    }
+
     @Test
     func `the test pack loads clean`() throws {
         #expect(try pack().diagnostics.isEmpty)

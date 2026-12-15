@@ -69,6 +69,32 @@ private final class TrickleProtocol: URLProtocol {
     }
 }
 
+/// Echo the request timeout in the response body so tests do not have to
+/// measure a timer. A matching validator returns a bodyless 304.
+private final class BudgetProtocol: URLProtocol {
+    static let etag = #""current""#
+
+    override static func canInit(with _: URLRequest) -> Bool {
+        true
+    }
+
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let unchanged = request.value(forHTTPHeaderField: "If-None-Match") == Self.etag
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: unchanged ? 304 : 200, httpVersion: "HTTP/1.1", headerFields: ["ETag": Self.etag])
+        else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !unchanged { client?.urlProtocol(self, didLoad: Data(String(request.timeoutInterval).utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 /// The wall-clock bound: `URLRequest.timeoutInterval` is an idle interval,
 /// so a server that keeps trickling holds a fetch open forever unless the
 /// fetcher bounds the whole request itself.
@@ -77,6 +103,53 @@ struct ELVFetchDeadlineTests {
     @Test
     func `The session's resource timeout is the budget ceiling`() {
         #expect(ELVHTTPFetcher().resourceTimeout == ELVFetchBudget.timeoutCeiling)
+        #expect(ELVHTTPFetcher(timeoutCap: 4).resourceTimeout == 4)
+        #expect(ELVHTTPFetcher(timeoutCap: 0).resourceTimeout == 1)
+        #expect(ELVHTTPFetcher(timeoutCap: .infinity).resourceTimeout == ELVFetchBudget.timeoutCeiling)
+    }
+
+    @Test(arguments: [2.0, 30.0])
+    func `Page loads and conditional GETs use the shorter of the host cap and request timeout`(_ timeout: TimeInterval) async throws {
+        let fetcher = ELVHTTPFetcher(protocolClasses: [BudgetProtocol.self], timeoutCap: 4)
+        let url = try #require(URL(string: "https://budget.example/page"))
+        let budget = ELVFetchBudget(timeout: timeout)
+        let expected = min(timeout, 4)
+
+        let page = try await fetcher.fetch(url, budget: budget)
+        let fresh = try await fetcher.fetchConditional(url, ifNoneMatch: #""old""#, budget: budget)
+        #expect(Double(page.bodyText) == expected)
+        #expect(!fresh.notModified)
+        #expect(fresh.etag == BudgetProtocol.etag)
+        let body = try #require(fresh.response?.bodyText)
+        #expect(Double(body) == expected)
+    }
+
+    @Test
+    func `Omitting conditional arguments preserves the transport's ETag and 304 handling`() async throws {
+        let fetcher: any ELVFetching = ELVHTTPFetcher(protocolClasses: [BudgetProtocol.self])
+        let url = try #require(URL(string: "https://budget.example/pack"))
+        let fresh = try await fetcher.fetchConditional(url)
+        #expect(fresh.etag == BudgetProtocol.etag)
+        let refreshed = try await fetcher.fetchConditional(url, budget: .standard)
+        #expect(refreshed.etag == BudgetProtocol.etag)
+        let cached = try await fetcher.fetchConditional(url, ifNoneMatch: fresh.etag)
+        #expect(cached.notModified)
+        #expect(cached.etag == fresh.etag)
+    }
+
+    @Test
+    func `A transport without conditional support returns a fresh response and no ETag`() async throws {
+        struct PlainFetcher: ELVFetching {
+            func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget: ELVFetchBudget) async throws -> ELVFetchResponse {
+                #expect(budget.timeout == 3)
+                return ELVFetchResponse(finalURL: url, status: 200, data: Data(), bodyText: "", truncated: false)
+            }
+        }
+        let url = try #require(URL(string: "https://budget.example/pack"))
+        let fetched = try await PlainFetcher().fetchConditional(url, ifNoneMatch: BudgetProtocol.etag, budget: ELVFetchBudget(timeout: 3))
+        #expect(!fetched.notModified)
+        #expect(fetched.response?.finalURL == url)
+        #expect(fetched.etag == nil)
     }
 
     @Test

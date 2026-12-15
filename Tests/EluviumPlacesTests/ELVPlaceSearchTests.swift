@@ -1,4 +1,5 @@
 import Foundation
+import MapKit
 import Testing
 @testable import EluviumPlaces
 
@@ -6,6 +7,25 @@ private typealias Point = ELVAnchorLadder.Point
 
 @Suite("Place lookup guards")
 struct ELVPlaceLookupGuardsTests {
+    @Test
+    func `MapKit uses the requested search region and treats only a missing placemark as an empty result`() async throws {
+        let anchor = Point(latitude: 35.65, longitude: 139.74)
+        var searcher = ELVMapKitPlaceSearch()
+        searcher.searchItems = { request in
+            #expect(request.naturalLanguageQuery == "Tower")
+            #expect(request.resultTypes.contains(.pointOfInterest))
+            #expect(abs(request.region.center.latitude - anchor.latitude) < 0.001)
+            #expect(abs(request.region.center.longitude - anchor.longitude) < 0.001)
+            throw MKError(.placemarkNotFound)
+        }
+        let results = try await searcher.search("Tower", near: anchor, radiusMeters: 500)
+        #expect(results.isEmpty)
+        searcher.searchItems = { _ in throw MKError(.loadingThrottled) }
+        await #expect(throws: MKError.self) {
+            try await searcher.search("Tower", near: nil, radiusMeters: 500)
+        }
+    }
+
     @Test
     func `A result echoing no query token is a junk match`() {
         #expect(!ELVPlaceLookupGuards.echoes(

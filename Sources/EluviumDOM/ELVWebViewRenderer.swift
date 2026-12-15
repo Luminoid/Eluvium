@@ -79,10 +79,15 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
     /// stale-pool sequences without a network load.
     var urlProbeOverride: ((WKWebView) -> URL?)?
 
+    /// Creates a renderer that keeps its web view pooled until a memory warning.
+    public convenience init(watchdogSeconds: Double = 30) {
+        self.init(watchdogSeconds: watchdogSeconds, idleTeardownSeconds: nil)
+    }
+
     /// `idleTeardownSeconds` releases the pooled webview once no render has
     /// run for that long (a paste flow renders in bursts, then sits idle);
     /// nil keeps it pooled until a memory warning.
-    public init(watchdogSeconds: Double = 30, idleTeardownSeconds: Double? = nil) {
+    public init(watchdogSeconds: Double = 30, idleTeardownSeconds: Double?) {
         // Bounded before it becomes a `Duration` (which traps on a
         // non-finite or out-of-range value): a century, the package's
         // duration ceiling.

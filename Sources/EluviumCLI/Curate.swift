@@ -103,11 +103,11 @@ private func warnAboutCapabilities(subsetJSON: Data) {
 
 /// The package modules that provide what `source` lacks under `capabilities`,
 /// read off the source's own requirements (never parsed from the skip reason):
-/// a `dom` step needs EluviumDOM, the `place.*` / `geo.*` ops EluviumPlaces, the
+/// a required `dom` step needs EluviumDOM, the `place.*` / `geo.*` ops EluviumPlaces, the
 /// `shortlink.*` ops EluviumNet. An op no package module provides gets no hint.
 private func providingModules(for source: ELVSource, capabilities: ELVCapabilities) -> [String] {
     var modules: [String] = []
-    let needsDOM = source.fetch?.requiredModes.contains(ELVFetchModes.dom) == true || source.requires.contains("fetch:\(ELVFetchModes.dom)")
+    let needsDOM = source.fetch?.gatingModes.contains(ELVFetchModes.dom) == true || source.requires.contains("fetch:\(ELVFetchModes.dom)")
     if needsDOM, !capabilities.fetchModes.contains(ELVFetchModes.dom) {
         modules.append("EluviumDOM")
     }

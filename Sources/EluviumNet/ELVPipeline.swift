@@ -51,7 +51,7 @@ public struct ELVPipeline: Sendable {
     public init(pack: ELVLoadedPack, fetcher: any ELVFetching = ELVHTTPFetcher(), domRenderer: (any ELVDOMRendering)? = nil) {
         self.pack = pack
         self.fetcher = fetcher
-        self.domRenderer = domRenderer
+        self.domRenderer = pack.capabilities.fetchModes.contains(ELVFetchModes.dom) ? domRenderer : nil
     }
 
     /// A progress callback fired as each stage begins.
@@ -71,7 +71,12 @@ public struct ELVPipeline: Sendable {
     /// the egress policy is https-only and ATS refuses plain http inside an
     /// app anyway, so the front door upgrades the scheme instead of failing
     /// every such paste with an opaque transport error.
-    public func run(url inputURL: URL, progress: ProgressHandler? = nil, onUpdate: UpdateHandler? = nil) async -> ELVPipelineRun {
+    public func run(url inputURL: URL, progress: ProgressHandler? = nil) async -> ELVPipelineRun {
+        await run(url: inputURL, progress: progress, onUpdate: nil)
+    }
+
+    /// Resolves a URL and delivers provisional records before the final result.
+    public func run(url inputURL: URL, progress: ProgressHandler? = nil, onUpdate: UpdateHandler?) async -> ELVPipelineRun {
         await run(input: ELVPastedInput(url: inputURL), progress: progress, onUpdate: onUpdate)
     }
 
@@ -106,7 +111,12 @@ public struct ELVPipeline: Sendable {
     /// that has no recognizable input URL. The seed is pack-authored text
     /// under the same egress review as any step URL, and every fetch it
     /// triggers still passes the egress policy.
-    public func runSeed(sourceId: String, progress: ProgressHandler? = nil, onUpdate: UpdateHandler? = nil) async -> ELVPipelineRun {
+    public func runSeed(sourceId: String, progress: ProgressHandler? = nil) async -> ELVPipelineRun {
+        await runSeed(sourceId: sourceId, progress: progress, onUpdate: nil)
+    }
+
+    /// Resolves a seed and delivers provisional records before the final result.
+    public func runSeed(sourceId: String, progress: ProgressHandler? = nil, onUpdate: UpdateHandler?) async -> ELVPipelineRun {
         let started = ContinuousClock.now
         var trace = ELVRunTrace()
         guard let source = pack.source(withId: sourceId), let seed = source.seed,
@@ -454,10 +464,7 @@ public struct ELVPipeline: Sendable {
         progress?(.fetch)
         for (index, step) in steps.enumerated() {
             var stepTrace = ELVStepTrace(sourceId: source.id, index: index, mode: step.mode, host: ELVLogFormat.traceHost(canonicalURL))
-            // Runs none / http / json / feed, and dom when a renderer is
-            // injected; native escalation is the Places layer's job.
-            let runnable = ELVFetchModes.coreExecutable.contains(step.mode) || (step.mode == ELVFetchModes.dom && domRenderer != nil)
-            guard runnable else {
+            guard canRun(mode: step.mode) else {
                 skippedModes.append(step.mode)
                 stepTrace.outcome = .skipped
                 trace.steps.append(stepTrace)
@@ -587,6 +594,16 @@ public struct ELVPipeline: Sendable {
             return .failed(.formatDrift("no fields extracted"), sourceId: source.id)
         }
         return .record(record)
+    }
+
+    /// Optional steps can survive loading without their transport. Only
+    /// execute modes the host enabled when it loaded this pack.
+    private func canRun(mode: String) -> Bool {
+        switch mode {
+        case ELVFetchModes.none: true
+        case ELVFetchModes.dom: domRenderer != nil
+        default: ELVFetchModes.urlTransports.contains(mode) && pack.capabilities.fetchModes.contains(mode)
+        }
     }
 
     /// A coordinate-only share may resolve to a feature before its panel

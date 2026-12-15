@@ -39,6 +39,12 @@ public enum ELVExtractor {
     /// input set (`ELVNativeOpMemo`): the fields that `select` its outputs
     /// share the one run.
     public static func extract(fields: [ELVFieldSpec], context: ELVExtractionContext) -> FieldResult {
+        extract(fields: fields, context: context, onPendingLookup: nil)
+    }
+
+    /// During an offline preview, report reachable async candidates before
+    /// their synchronous fallbacks win. Only earlier fields are in scope here.
+    static func extract(fields: [ELVFieldSpec], context: ELVExtractionContext, onPendingLookup: (() -> Void)?) -> FieldResult {
         var context = context
         var values: [String: ELVValue] = [:]
         var provenance: [String: ELVProvenance] = [:]
@@ -46,7 +52,7 @@ public enum ELVExtractor {
 
         for field in fields {
             for (index, candidate) in field.candidates.enumerated() {
-                guard let value = evaluate(candidate, context: context, memo: &memo), !value.isEmpty else { continue }
+                guard let value = evaluate(candidate, context: context, memo: &memo, onPendingLookup: onPendingLookup), !value.isEmpty else { continue }
                 values[field.name] = value
                 provenance[field.name] = ELVProvenance(origin: candidate.from.provenanceTag, candidateIndex: index)
                 context.fields[field.name] = value
@@ -106,11 +112,15 @@ public enum ELVExtractor {
         return evaluate(candidate, context: context, memo: &memo)
     }
 
-    private static func evaluate(_ candidate: ELVCandidate, context: ELVExtractionContext, memo: inout ELVNativeOpMemo) -> ELVValue? {
+    private static func evaluate(_ candidate: ELVCandidate, context: ELVExtractionContext, memo: inout ELVNativeOpMemo, onPendingLookup: (() -> Void)? = nil) -> ELVValue? {
         if case let .native(op, input) = candidate.from {
-            guard let nativeOp = ELVNativeOps.lookup(op),
-                  let resolved = resolveNativeInputs(input, context: context)
-            else { return nil }
+            guard let nativeOp = ELVNativeOps.lookup(op) else {
+                if let onPendingLookup, ELVNativeOps.lookupAsync(op) != nil, resolveNativeInputs(input, context: context) != nil {
+                    onPendingLookup()
+                }
+                return nil
+            }
+            guard let resolved = resolveNativeInputs(input, context: context) else { return nil }
             let key = ELVNativeOpMemo.Key(op: ELVNativeOps.canonical(op), input: resolved)
             let outputs: [String: ELVValue]?
             if case let .outputs(cached)? = memo.entries[key] {

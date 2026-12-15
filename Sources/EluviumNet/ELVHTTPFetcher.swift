@@ -5,13 +5,14 @@ import Foundation
 /// a streaming byte cap, a wall-clock deadline, and typed failures.
 /// `URLSession` follows redirects under `ELVRedirectGuard`; the final URL
 /// re-enters recognition at the pipeline layer. A struct, not an actor: the
-/// only state is the session, which is itself thread-safe, and an actor hop
+/// session is thread-safe, its settings are immutable, and an actor hop
 /// per fetch would serialize every source's transport behind one queue.
 public struct ELVHTTPFetcher: ELVFetching, Sendable {
     private let session: URLSession
     /// The host's ceiling on any one request's wall-clock budget.
-    private let timeoutCap: TimeInterval?
+    private let timeoutCap: TimeInterval
 
+    /// Uses each request's budget up to `ELVFetchBudget.timeoutCeiling`.
     public init() {
         self.init(protocolClasses: nil)
     }
@@ -27,15 +28,16 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
     /// Internal for tests: a stub `URLProtocol` stands in for the network so
     /// the deadline and cap paths run offline. The session is ephemeral with
     /// cookies off (no session sharing with anything the user is
-    /// logged into), and its resource timeout is the budget ceiling so a
-    /// transfer outlasting every per-request bound still ends.
+    /// logged into). The resource timeout also bounds a slow response
+    /// between the body reader's deadline checks.
     init(protocolClasses: [AnyClass]?, timeoutCap: TimeInterval? = nil) {
-        self.timeoutCap = timeoutCap.map { $0.isFinite ? min(max($0, 1), ELVFetchBudget.timeoutCeiling) : ELVFetchBudget.timeoutCeiling }
+        let limit = timeoutCap ?? ELVFetchBudget.timeoutCeiling
+        self.timeoutCap = limit.isFinite ? min(max(limit, 1), ELVFetchBudget.timeoutCeiling) : ELVFetchBudget.timeoutCeiling
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpAdditionalHeaders = nil
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForResource = ELVFetchBudget.timeoutCeiling
+        configuration.timeoutIntervalForResource = self.timeoutCap
         if let protocolClasses {
             configuration.protocolClasses = protocolClasses
         }
@@ -45,17 +47,16 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
     /// Internal for tests: the session-level wall-clock ceiling.
     var resourceTimeout: TimeInterval { session.configuration.timeoutIntervalForResource }
 
+    /// Reads a page using the shorter of the request budget and host timeout.
     public func fetch(
         _ url: URL,
         persona: ELVUAPersona,
         referer: URL?,
         accept: String?,
-        budget requested: ELVFetchBudget
+        budget: ELVFetchBudget
     ) async throws -> ELVFetchResponse {
-        var budget = requested
-        if let timeoutCap { budget.timeout = min(budget.timeout, timeoutCap) }
-        let deadline = ContinuousClock.now + .seconds(budget.timeout)
-        var request = try Self.request(for: ELVRequestLocalization.url(url), budget: budget)
+        var request = try self.request(for: ELVRequestLocalization.url(url), budget: budget)
+        let deadline = ContinuousClock.now + .seconds(request.timeoutInterval)
         request.setValue(ELVRequestLocalization.language, forHTTPHeaderField: "Accept-Language")
         request.setValue(persona.headerValue, forHTTPHeaderField: "User-Agent")
         request.setValue(accept ?? "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -76,8 +77,8 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
         ifNoneMatch: String?,
         budget: ELVFetchBudget
     ) async throws -> ELVConditionalFetchResult {
-        let deadline = ContinuousClock.now + .seconds(budget.timeout)
-        var request = try Self.request(for: ELVRequestLocalization.url(url), budget: budget)
+        var request = try self.request(for: ELVRequestLocalization.url(url), budget: budget)
+        let deadline = ContinuousClock.now + .seconds(request.timeoutInterval)
         request.setValue(ELVUAPersona.mobileSafari.headerValue, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let ifNoneMatch {
@@ -97,13 +98,14 @@ public struct ELVHTTPFetcher: ELVFetching, Sendable {
 
     // MARK: - Shared legs
 
-    /// The egress-vetted request skeleton. `timeoutInterval` is URLSession's
-    /// idle bound; the wall-clock bound is the caller's deadline.
-    private static func request(for url: URL, budget: ELVFetchBudget) throws -> URLRequest {
+    /// The request's idle timeout and the body reader's deadline use the
+    /// same effective budget for both page loads and conditional pack checks.
+    private func request(for url: URL, budget: ELVFetchBudget) throws -> URLRequest {
         if let reason = ELVEgressPolicy.violation(url) {
             throw ELVFetchFailure.egressBlocked(reason)
         }
-        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: budget.timeout)
+        guard budget.timeout > 0 else { throw ELVFetchFailure.timeout }
+        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: min(budget.timeout, timeoutCap))
     }
 
     /// Opens the response stream: the guard caps hops and re-runs the egress

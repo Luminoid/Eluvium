@@ -64,6 +64,50 @@ struct ELVPipelinePasteTests {
     }
 
     @Test
+    func `A pack loaded for offline use never runs an optional network step`() async throws {
+        let json = """
+        {
+          "schemaVersion": 1, "schemaMinor": 5, "packVersion": "offline",
+          "sources": [{
+            "id": "trails", "kind": "trail", "match": {"host": ["trail.example"], "path": "/:name"},
+            "fetch": {"mode": "composite", "steps": [
+              {"mode": "none"}, {"mode": "http", "when": {"missingAny": ["rating"]}}
+            ]},
+            "fields": [{"name": "title", "candidates": [{"from": {"urlParam": "name"}}]}]
+          }]
+        }
+        """
+        let pack = try ELVPackLoader.load(embedded: Data(json.utf8), capabilities: .core)
+        let fetcher = PastePageFetcher(html: "")
+        let pipeline = ELVPipeline(pack: pack, fetcher: fetcher)
+        let input = try #require(ELVPastedInput.parse("https://trail.example/Mist"))
+        let preview = pipeline.preview(input: input)
+        #expect(!preview.needsFullRun)
+        let run = await pipeline.run(input: input)
+        #expect(run.record?.fields["title"] == .text("Mist"))
+        #expect(run.trace.steps.last?.outcome == .skipped)
+        #expect(fetcher.fetchCount == 0)
+    }
+
+    @Test
+    func `URL and seed progress callbacks keep their original signatures`() async throws {
+        let pack = try ELVPackLoader.load(embedded: Data(packJSON.utf8), capabilities: ELVCapabilities(fetchModes: ["http"], binaryVersion: ELVBinary.version))
+        let fetcher = PastePageFetcher(html: "<title>Trail</title>")
+        let pipeline = ELVPipeline(pack: pack, fetcher: fetcher)
+        let session = ELVIngestSession(pack: pack, fetcher: fetcher)
+        let run = pipeline.run(url:progress:)
+        let seed = pipeline.runSeed(sourceId:progress:)
+        let ingest = session.ingest(url:progress:)
+        let url = try #require(URL(string: "https://www.alltrails.com/trail/us/wyoming/hidden-falls-trail"))
+        let stages = Mutex<[ELVPipelineStage]>([])
+        let progress: ELVPipeline.ProgressHandler = { stage in stages.withLock { $0.append(stage) } }
+        #expect(await run(url, progress).record != nil)
+        #expect(await ingest(url, progress).record != nil)
+        #expect(await seed("missing", nil).record == nil)
+        #expect(stages.withLock { $0.filter { $0 == .assemble }.count } == 2)
+    }
+
+    @Test
     func `the share name and blurb stats survive a redirect chase`() async throws {
         let (pipeline, _) = try pipeline(html: "<html><head></head><body>No metas here</body></html>")
         let input = try #require(ELVPastedInput.parse("Moderate · 5.1 mi\nHidden Falls on AllTrails https://yelp.to/to-alltrails"))

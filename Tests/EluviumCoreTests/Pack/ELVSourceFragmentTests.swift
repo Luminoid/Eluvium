@@ -4,6 +4,19 @@ import Testing
 
 @Suite("Pack fragments")
 struct ELVSourceFragmentTests {
+    @Test
+    func `A pack built with a fetch fragment matches the decoded pack`() throws {
+        let plan = try JSONDecoder().decode(ELVFetchPlan.self, from: Data(#"{"mode":"http"}"#.utf8))
+        let fragment = ELVSourceFragment(fetch: plan)
+        let pack = ELVSourcePack(schemaVersion: 1, packVersion: "t", fragments: ["page": fragment], sources: [])
+        let json = #"{"schemaVersion":1,"packVersion":"t","fragments":{"page":{"fetch":{"mode":"http"}}},"sources":[]}"#
+        let decoded = try JSONDecoder().decode(ELVSourcePack.self, from: Data(json.utf8))
+
+        #expect(ELVSourceFragment().isEmpty)
+        #expect(!fragment.isEmpty)
+        #expect(pack == decoded)
+    }
+
     private func load(_ json: String, modes: Set<String> = ["http", "json"]) throws -> ELVLoadedPack {
         try ELVPackLoader.load(embedded: Data(json.utf8), capabilities: ELVCapabilities(fetchModes: modes, binaryVersion: "0.1"))
     }

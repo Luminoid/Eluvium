@@ -28,6 +28,8 @@ public struct ELVEscalationTrigger: Sendable, Decodable, Equatable {
     /// inert.
     public var ref: String?
 
+    /// Defines a step's URL restrictions and response conditions. A nonempty
+    /// `anyOf` takes precedence over the other response conditions.
     public init(
         status: [Int] = [],
         emptyRecord: Bool = false,
@@ -96,9 +98,14 @@ public struct ELVEscalationTrigger: Sendable, Decodable, Equatable {
         return true
     }
 
+    /// Evaluates the previous step without a source-specific brand.
+    public func fires(status previousStatus: Int, extractedFields: [String: ELVValue]) -> Bool {
+        fires(status: previousStatus, extractedFields: extractedFields, brand: nil)
+    }
+
     /// Whether this trigger fires for the previous step's outcome. `brand`
     /// is the source's brand (its `title`), which `weakAny` treats as weak.
-    public func fires(status previousStatus: Int, extractedFields: [String: ELVValue], brand: String? = nil) -> Bool {
+    public func fires(status previousStatus: Int, extractedFields: [String: ELVValue], brand: String?) -> Bool {
         if !anyOf.isEmpty {
             return anyOf.contains { $0.fires(status: previousStatus, extractedFields: extractedFields, brand: brand) }
         }
@@ -113,13 +120,10 @@ public struct ELVEscalationTrigger: Sendable, Decodable, Equatable {
     }
 }
 
-/// One step of a fetch plan. `mode` is open (`http`, `json`, `dom`, `feed`,
-/// `archive`); a binary without the mode skips the source through the
-/// capability gate. A step that declares no `mode` decodes as
-/// `ELVFetchModes.unsupported`, which no binary provides: the source is
-/// skipped with a reason and the validator names the step, so a missing
-/// transport never silently turns into an http fetch.
+/// One step of a fetch plan. `ELVFetchPlan.gatingModes` determines which
+/// modes the host must support. Omitting `mode` invalidates the source.
 public struct ELVFetchStep: Sendable, Decodable, Equatable {
+    /// The fetch mode to run for this step.
     public var mode: String
     /// A persona name from the binary-owned set (`ELVUAPersona`); an unknown
     /// name resolves to `mobileSafari` and the validator notes it.
@@ -160,12 +164,13 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
     public var settle: ELVSettlePolicy?
     /// `dom` mode: canonical-URL capture.
     public var captureCanonical: ELVCanonicalCapture?
-    /// `dom` mode (schemaMinor 5): named rendered-text regions to read
-    /// (`ELVDOMRegion`: `h1`, `header`, `body`), landing in the document's
-    /// `cssResults` under `@h1` / `@header` / `@body` for native ops. Unknown
-    /// names are ignored with a validator note.
+    /// Names from `ELVDOMRegion` to read in a DOM step. Text and image
+    /// sources appear in `ELVDocument.cssResults` under each region's `key`.
+    /// The validator reports unknown names and the renderer ignores them.
     public var regions: [String]
 
+    /// Creates a step with optional extraction rules. A previous status in
+    /// `skipOnStatus` rules out the step even when `when` would allow it.
     public init(
         mode: String,
         ua: String? = nil,
@@ -271,6 +276,8 @@ public struct ELVFetchPlan: Sendable, Decodable, Equatable {
     /// A single-mode dom plan's regions, lifted into its one step.
     public var regions: [String]
 
+    /// Creates a single-mode plan or, with `ELVFetchModes.composite`, a
+    /// sequence of fetches defined by `steps`.
     public init(
         mode: String,
         ua: String? = nil,
@@ -333,14 +340,10 @@ public struct ELVFetchPlan: Sendable, Decodable, Equatable {
         Set(resolvedSteps.map(\.mode)).subtracting([ELVFetchModes.none])
     }
 
-    /// The modes a binary must provide to load the source at all (capability
-    /// gating): the first step's, and every step that always runs. A
-    /// conditional step after the first (an escalation behind `when`) only
-    /// degrades without its mode — the pipeline skips a step it cannot run,
-    /// so a binary without WebKit keeps the source's http rung instead of
-    /// losing the source. A step that declares no mode always gates
-    /// (`ELVFetchModes.unsupported`, which no binary provides): a missing
-    /// transport is an authoring error, never a silent skip.
+    /// Modes required to load the source, excluding `none`. The first step
+    /// and every unconditional step require support. Later steps with `when`
+    /// or a nonempty `skipOnStatus` can be skipped if unavailable. A step
+    /// without a declared mode always requires `ELVFetchModes.unsupported`.
     public var gatingModes: Set<String> {
         let gating = resolvedSteps.enumerated().filter { index, step in
             index == 0 || (step.when == nil && step.skipOnStatus.isEmpty) || step.mode == ELVFetchModes.unsupported

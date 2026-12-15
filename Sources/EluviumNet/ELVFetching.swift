@@ -82,6 +82,7 @@ public struct ELVConditionalFetchResult: Sendable {
     /// The response's `ETag`, to persist for the next conditional GET.
     public var etag: String?
 
+    /// True when the cached representation is still current (HTTP 304).
     public var notModified: Bool { response == nil }
 
     public init(response: ELVFetchResponse?, etag: String?) {
@@ -129,7 +130,20 @@ public extension ELVFetching {
         try await fetch(url, persona: persona, referer: referer, accept: accept, budget: budget)
     }
 
-    func fetchConditional(_ url: URL, ifNoneMatch _: String? = nil, budget: ELVFetchBudget = .standard) async throws -> ELVConditionalFetchResult {
+    /// Uses the standard budget and forwards the validator to the transport.
+    func fetchConditional(_ url: URL, ifNoneMatch: String? = nil) async throws -> ELVConditionalFetchResult {
+        try await fetchConditional(url, ifNoneMatch: ifNoneMatch, budget: .standard)
+    }
+
+    /// Requests a fresh representation and its ETag with the supplied budget.
+    func fetchConditional(_ url: URL, budget: ELVFetchBudget) async throws -> ELVConditionalFetchResult {
+        try await fetchConditional(url, ifNoneMatch: nil, budget: budget)
+    }
+
+    /// Transports without conditional support always return a fresh response.
+    /// Keep defaults on the forwarding overloads so an omitted argument still
+    /// dispatches to a transport's own implementation.
+    func fetchConditional(_ url: URL, ifNoneMatch _: String?, budget: ELVFetchBudget) async throws -> ELVConditionalFetchResult {
         let response = try await fetch(url, budget: budget)
         return ELVConditionalFetchResult(response: response, etag: nil)
     }
