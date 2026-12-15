@@ -259,14 +259,55 @@ struct ELVStarterMediaSourcesTests {
         #expect(record.fields["image"] == .media(ELVMediaRef(url: expected, kind: ELVMediaRef.image)))
     }
 
-    // MARK: - Feed-backed channels (2026-08-29)
+    // MARK: - Community links and feed-backed channels
 
     @Test
-    func `The feed-backed trio maps the envelope's nextPage pointer the way generic.feed does`() throws {
+    func `Reddit communities keep their identity and a usable offline link without requesting a retired feed`() throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: [], binaryVersion: ELVBinary.version))
+        let source = try #require(pack.source(withId: "reddit.subreddit"))
+        #expect(source.fetch?.resolvedSteps.map(\.mode) == ["none"])
+        #expect(source.collections.isEmpty)
+        for example in source.examples {
+            let input = try #require(ELVPastedInput.parse(example.input, policy: pack.pastePolicy))
+            let preview = pack.preview(input)
+            let record = preview.record
+            #expect(record.sourceId == source.id)
+            #expect(record.kind == "link")
+            #expect(preview.pending.isEmpty)
+            #expect(record.fields["title"] == .text("r/\(input.url.lastPathComponent)"))
+            #expect(record.fields["link"] == .url(input.url))
+            #expect(record.externalId == input.url.lastPathComponent.lowercased())
+            #expect(record.collections.isEmpty)
+            #expect(example.unmetExpectations(for: record).isEmpty)
+        }
+
+        let tracked = try assemble("https://old.reddit.com/r/iOSProgramming?utm_source=share")
+        let canonical = try #require(URL(string: "https://www.reddit.com/r/iOSProgramming/"))
+        #expect(tracked.fields["link"] == .url(canonical))
+        #expect(tracked.fields["label"] == .text("r/iOSProgramming"))
+        #expect(tracked.identities == [ELVIdentity(namespace: "reddit.subreddit", value: "iosprogramming", origin: .declared)])
+    }
+
+    @Test
+    func `Posts and feed URLs do not acquire a single community identity`() throws {
+        let pack = try loaded()
+        for path in ["swift/comments/abc123/some_post/", "swift/.rss", "swift/new/", "swift%2Fcomments"] {
+            let url = try #require(URL(string: "https://www.reddit.com/r/\(path)"))
+            #expect(pack.registry.recognize(url)?.sourceId != "reddit.subreddit")
+        }
+        for path in ["swift.rss", "swift+programming"] {
+            let record = try assemble("https://www.reddit.com/r/\(path)")
+            #expect(record.identities.isEmpty)
+            #expect(record.fields["link"] == nil)
+        }
+    }
+
+    @Test
+    func `Feed-backed channels map the envelope's nextPage pointer the way generic.feed does`() throws {
         let pack = try loaded()
         let floor = try #require(pack.source(withId: "generic.feed"))
         let floorNextPage = try #require(floor.fields.first { $0.name == "nextPage" })
-        for id in ["reddit.subreddit", "youtube.channel", "mastodon.profile"] {
+        for id in ["youtube.channel", "mastodon.profile"] {
             let source = try #require(pack.source(withId: id))
             let nextPage = try #require(source.fields.first { $0.name == "nextPage" }, "\(id)")
             #expect(nextPage.candidates == floorNextPage.candidates, "\(id)")
@@ -274,19 +315,8 @@ struct ELVStarterMediaSourcesTests {
     }
 
     @Test
-    func `Reddit, YouTube channels, and Mastodon recognize and route to their feeds`() throws {
+    func `YouTube channels and Mastodon recognize and route to their feeds`() throws {
         let pack = try loaded()
-
-        // Reddit: the subreddit page routes to its .rss via a URL template;
-        // post URLs stay off the source (they fall through to the floor).
-        let subreddit = try #require(URL(string: "https://www.reddit.com/r/swift/"))
-        let redditMatch = try #require(pack.registry.recognize(subreddit))
-        #expect(redditMatch.sourceId == "reddit.subreddit")
-        #expect(redditMatch.params["name"] == "swift")
-        let reddit = try #require(pack.source(withId: "reddit.subreddit"))
-        #expect(reddit.fetch?.resolvedSteps.first?.url == "https://www.reddit.com/r/{param.name}/.rss")
-        let post = try #require(URL(string: "https://www.reddit.com/r/swift/comments/abc123/some_post/"))
-        #expect(pack.registry.recognize(post)?.sourceId != "reddit.subreddit")
 
         // YouTube: the /channel/:id form templates the videos feed; the
         // @handle form fetches the page and relies on feed autodiscovery.
@@ -309,8 +339,7 @@ struct ELVStarterMediaSourcesTests {
         let mastodon = try #require(pack.source(withId: "mastodon.profile"))
         #expect(mastodon.fetch?.resolvedSteps.first?.url == nil)
 
-        // All three are feed sources meeting the example floor, per pack policy.
-        for id in ["reddit.subreddit", "youtube.channel", "mastodon.profile"] {
+        for id in ["youtube.channel", "mastodon.profile"] {
             let source = try #require(pack.source(withId: id))
             #expect(source.kind == "feed", "\(id)")
             #expect(source.examples.count >= 2, "\(id)")
@@ -406,11 +435,7 @@ struct ELVStarterMediaSourcesTests {
     }
 
     @Test
-    func `The feed trio keys on the channel id, the lowercased subreddit, and handle@instance`() throws {
-        let reddit = try assemble("https://www.reddit.com/r/iOSProgramming/")
-        #expect(reddit.externalId == "iosprogramming")
-        #expect(reddit.identities == [ELVIdentity(namespace: "reddit.subreddit", value: "iosprogramming", origin: .declared)])
-
+    func `Feed-backed channels key on channel id and handle@instance`() throws {
         // Mastodon's context URL is the autodiscovered feed after the fetch.
         for url in ["https://mastodon.social/@Gargron", "https://mastodon.social/@Gargron.rss"] {
             let profile = try record("mastodon.profile", url: url, params: ["user": "Gargron"], json: #"{"title": "Eugen Rochko", "items": []}"#)

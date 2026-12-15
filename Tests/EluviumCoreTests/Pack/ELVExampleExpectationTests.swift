@@ -7,6 +7,17 @@ import Testing
 @Suite("Example expectations")
 struct ELVExampleExpectationTests {
     @Test
+    func `forbidden fields fail without publishing their values`() throws {
+        let data = Data(#"{"input":"https://example.com/property","expect":{"absent":["checkIn","checkOut","externalId"]}}"#.utf8)
+        let example = try JSONDecoder().decode(ELVExample.self, from: data)
+        var record = ELVRecord(sourceId: "s", externalId: "url:1234", kind: "lodging")
+        #expect(example.unmetExpectations(for: record).isEmpty)
+        record.fields["checkIn"] = .text("2026-12-16")
+        record.externalId = "123"
+        #expect(example.unmetExpectations(for: record) == ["unexpected field checkIn", "unexpected field externalId"])
+    }
+
+    @Test
     func `Expectation checks cover kind and non-empty fields`() {
         let example = ELVExample(input: "https://example.com/x", expectedKind: "trail", expectedNonEmpty: ["title", "distance", "blurb"])
         let bad = ELVRecord(sourceId: "s", kind: "product", fields: ["title": .text("A"), "blurb": .text("   ")])

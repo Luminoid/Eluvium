@@ -54,13 +54,32 @@ A paste flow reads the text in two halves. `ELVPastedInput.parse` decides whethe
 ```swift
 guard let input = ELVPastedInput.parse(text, policy: pack.pastePolicy) else { return }   // not a link
 let preview = pack.preview(input)            // synchronous: label, kind, URL-borne pin
-show(preview.record.fields["label"])
+show(preview.record)
 if preview.needsFullRun {
-    let run = await session.ingest(input: input)   // the blurb rides along to every step
+    let run = await session.ingest(input: input, onUpdate: receivePartialRecord)
+    if case let .record(record) = run.result { show(record) }
 }
 ```
 
+`onUpdate` delivers provisional records as more fields become available. It can run off the main actor. Apply updates in order, ignore them after a newer paste, and use the returned result for the final state. A caller joining a session's in-flight request receives the latest provisional record first. A cache hit returns immediately. Check `run.needsRetry` to distinguish a partial fetch from a completed one.
+
 Sources with a `label` ladder put one display label on each record, page-derived names ahead of a share blurb's name, ahead of the URL slug, ahead of the brand; a label your user typed (`userLabel:`) outranks them all.
+
+### Place names and photos
+
+Place records can carry a localized `label`, a distinct `originalPlaceName`, a street `address` and a city or region in `locality`. A shared name or a language-tagged listing can supply both spellings. When a place page supplies just one and the destination language can be inferred, the pipeline can request that page once more in the local language. A missing translation leaves the first result intact. Use `ELVPlaceNames.distinct(_:from:)` to suppress repeats after editing a name.
+
+The optional `image` field is a media reference. Place photos depend on the metadata a provider publishes. Consumers can load them on demand.
+
+For a search without a pin or address, a unique name match is required before copying location details. A viewport alone cannot supply a pin. When a tour redirects to a category page or a different tour, the original link keeps its own details and the trace reports the mismatch.
+
+Lodging records use the dates supplied by the shared link. A booking site’s default dates do not change the stay. A partial record can still carry a useful label when the site supplies no detail page.
+
+An example can check optional metadata with `"expect": {"textIfPresent": {"placeCountryCode": "US"}}`. A conflicting value fails the example. Add the field to `nonEmpty` as well when its absence should fail. For a property link without dates, `"expect": {"absent": ["checkIn", "checkOut"]}` flags either date appearing in the record.
+
+### Community links
+
+Reddit community URLs resolve offline to a `link` record with the community name, URL and stable identity. The [retirement of Reddit RSS feeds](https://www.reddit.com/r/help/comments/1xuk19s/weekly_recap_november_12_2026/) means these records no longer contain posts.
 
 ## Selecting sources
 
@@ -110,6 +129,8 @@ Versions only move forward. The store records the `packVersion` it last accepted
 
 ## Diagnostics: the run trace and the log
 
+In a composite fetch plan, a step can specify `"skipOnStatus": [403, 429]` to decline a retry after those responses. The exclusion takes precedence over `when`, including when earlier steps produced no fields. The trace retains the original failure and any usable fields stay on the record.
+
 Diagnostics are data first. Every pipeline run returns an `ELVPipelineRun`: the `result` (`.record`, `.unrecognized`, or `.failed(_, sourceId:)`) plus an `ELVRunTrace` that says what ran to get there.
 
 ```swift
@@ -134,7 +155,7 @@ The trace also backs a few failure rules that used to pass silently as empty rec
 
 The framework logs to the unified log under the subsystem `dev.luminoid.eluvium`, in the categories `Pack`, `Remote`, `Fetch`, `Extract`, `Render`, `Enumerate`, and `Import`. Each run writes one outcome line rendered from its trace: info for a record (missed fields are listed on that line: optional fields and drift sentinels miss on healthy runs), warning for a degraded record (a step failed or was truncated, a render did not settle, a native op threw, a canonical capture timed out) or a drift, error for any other failure, debug for a cancellation. Walks, imports, and pack loads write a notice summary; pack diagnostics, signature failures, and remote refresh failures are logged too, once, at the outermost call (a remote refresh's failed verification is the refresh's error line, with the verifier's own line at debug). Per-step and per-page detail goes to debug.
 
-Public log text holds source ids, hosts, statuses, byte counts, durations, and field and selector names. Full URLs go only into the private part of a line, because share tokens live in paths and query strings (a Komoot `share_token`, a Swarm `?s=`, a shared-list path). Field values appear only in private debug lines. Errors are attached with their type, domain, and code rather than a localized description.
+Public log text holds source IDs, hosts, statuses, byte counts, durations, field and selector names, and error codes. Only builds compiled with `DEBUG` include private details such as full URLs, paths, extracted values and error descriptions. Release builds omit these details even when a handler is installed and `minimumLevel` is `.debug`. Treat Debug logs as sensitive.
 
 ```swift
 #if DEBUG

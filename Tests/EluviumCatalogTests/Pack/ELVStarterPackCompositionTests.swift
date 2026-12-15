@@ -76,7 +76,7 @@ struct ELVStarterPackCompositionTests {
 
     @Test
     func `The pack version and prologue survived the split`() {
-        #expect(ELVStarterPack.json.contains("\"packVersion\": \"2026.10.31-starter.1\""))
+        #expect(ELVStarterPack.json.contains("\"packVersion\": \"2026.12.15-starter.4\""))
         #expect(ELVStarterPack.json.hasPrefix("{\n  \"schemaVersion\": 1"))
     }
 

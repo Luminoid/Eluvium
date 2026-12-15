@@ -90,14 +90,16 @@ public final class ELVRecordCardView: UIView {
         fieldPairs.removeAll()
         stack.lmk_removeAllArrangedSubviews()
 
-        let title = record.fields["title"].map(ELVValueDisplay.string) ?? record.kind
+        let useLabel = record.fields["label"] != nil && (record.kind == "place" || record.fields["title"] == nil)
+        let headingKey = useLabel ? "label" : "title"
+        let title = record.fields[headingKey].map(ELVValueDisplay.string) ?? record.kind
         let titleLabel = UILabel.lmk_make(.h3, text: title)
         // VoiceOver's rotor jumps between records by their titles.
         titleLabel.accessibilityTraits = .header
         stack.addArrangedSubview(titleLabel)
         stack.addArrangedSubview(makeMetaRow(sourceId: record.sourceId, kind: record.kind, externalId: record.externalId))
 
-        let orderedKeys = record.fields.keys.filter { $0 != "title" }.sorted()
+        let orderedKeys = Self.fieldKeys(for: record, headingKey: headingKey, title: title)
         for key in orderedKeys {
             guard let value = record.fields[key] else { continue }
             stack.addArrangedSubview(makeFieldRow(key: key, value: value, provenance: record.provenance[key]))
@@ -128,6 +130,27 @@ public final class ELVRecordCardView: UIView {
             }
         }
         applyFieldLayout()
+    }
+
+    /// The localized label and original name can also occur in the URL and
+    /// page metadata. Keep the raw record intact for copying and inspection.
+    private static func fieldKeys(for record: ELVRecord, headingKey: String, title: String) -> [String] {
+        var keys = record.fields.keys.filter { $0 != headingKey }.sorted()
+        guard record.kind == "place" else { return keys }
+        let nameKeys: Set = ["originalPlaceName", "title", "sharedName", "metaName", "metaNameRaw", "mapKitName", "placeName"]
+        if let index = keys.firstIndex(of: "originalPlaceName") {
+            keys.remove(at: index)
+            keys.insert("originalPlaceName", at: 0)
+        }
+        var names = [title]
+        return keys.filter { key in
+            if key == "pageAddress", record.fields[key] == record.fields["address"] { return false }
+            if key == "pageGeo", record.fields[key] == record.fields["geo"] { return false }
+            guard nameKeys.contains(key), case let .text(name)? = record.fields[key] else { return true }
+            guard names.allSatisfy({ ELVPlaceNames.distinct(name, from: $0) != nil }) else { return false }
+            names.append(name)
+            return true
+        }
     }
 
     /// Whether fields read inline (key beside value) under `traits`: in a
@@ -163,7 +186,7 @@ public final class ELVRecordCardView: UIView {
         fieldPairs.append(pair)
         row.addArrangedSubview(pair.stack)
         if let imageLoader, case let .media(media) = value, media.kind == ELVMediaRef.image {
-            row.addArrangedSubview(makeLeadingAligned(makeThumbnail(media: media, loader: imageLoader)))
+            row.addArrangedSubview(makeThumbnail(media: media, loader: imageLoader))
         }
         if let provenance {
             row.addArrangedSubview(makeLeadingAligned(makeProvenanceChip(provenance.origin)))
@@ -193,9 +216,8 @@ public final class ELVRecordCardView: UIView {
 
     /// A square placeholder that fills in asynchronously through the host's
     /// injected loader. The load task is cancelled on reconfigure, so a slow
-    /// image can't land on a rebuilt card; a failed load simply leaves the
-    /// placeholder (the URL text above the thumbnail already names the
-    /// image). Decorative for VoiceOver: the row's combined label reads.
+    /// image can't land on a rebuilt card. On failure keep the URL and
+    /// remove the empty box. VoiceOver reads the row's combined label.
     private func makeThumbnail(media: ELVMediaRef, loader: @escaping (ELVMediaRef) async -> UIImage?) -> UIView {
         let imageView = UIImageView()
         imageView.contentMode = .scaleAspectFit
@@ -205,14 +227,21 @@ public final class ELVRecordCardView: UIView {
         imageView.snp.makeConstraints { make in
             make.size.equalTo(Self.thumbnailSide)
         }
-        let task = Task { [weak imageView] in
+        let container = makeLeadingAligned(imageView)
+        let task = Task { [weak imageView, weak container] in
             let image = await loader(media)
-            guard !Task.isCancelled, let imageView, let image else { return }
+            guard !Task.isCancelled, let imageView else { return }
+            guard let image else {
+                container?.removeFromSuperview()
+                ELVLog.debug(.fetch, "Thumbnail unavailable host=\(ELVLogFormat.host(media.url))")
+                return
+            }
             imageView.image = image
             imageView.backgroundColor = .clear
+            ELVLog.debug(.fetch, "Thumbnail displayed host=\(ELVLogFormat.host(media.url))")
         }
         imageLoadTasks.append(task)
-        return imageView
+        return container
     }
 
     /// Display-only chip, quieter than the value it annotates through the

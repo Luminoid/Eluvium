@@ -185,4 +185,29 @@ public struct ELVPipelineRun: Sendable {
     public var record: ELVRecord? {
         if case let .record(record) = result { record } else { nil }
     }
+
+    /// Whether an explicit retry could complete a failed or partial lookup.
+    /// Optional field misses alone are normal. A useful fallback response
+    /// recovers an earlier refusal, whereas an empty page cannot do so.
+    public var needsRetry: Bool {
+        guard let record else {
+            if case .failed = result { return true }
+            return false
+        }
+        guard trace.nativeOpFailures.isEmpty, record.provenance["captureCanonical"] == nil else { return true }
+        var outstandingFailure = false
+        for step in trace.steps {
+            switch step.outcome {
+            case .failed, .cancelled:
+                outstandingFailure = true
+            case .produced:
+                if step.truncated || step.settled == false { return true }
+                if step.mode != ELVFetchModes.none, (step.extracted ?? 0) > 0, !step.notes.contains("local place name") {
+                    outstandingFailure = false
+                }
+            default: break
+            }
+        }
+        return outstandingFailure
+    }
 }

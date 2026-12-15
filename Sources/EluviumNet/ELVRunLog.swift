@@ -6,7 +6,7 @@ import Foundation
 /// a level that matches what happened, plus per-step detail at debug.
 ///
 /// Public text carries source ids, hosts, steps, codes, counts, and
-/// durations only. Full URLs and field values go in `private:`.
+/// durations only. Full URLs and field values are Debug-only private details.
 enum ELVRunLog {
     /// Caps keep a debug field dump to one legible line.
     private static let maxDumpedFields = 16
@@ -31,7 +31,9 @@ enum ELVRunLog {
         let source = trace.sourceIds.isEmpty ? "-" : trace.sourceIds.joined(separator: ">")
         let host = trace.inputHost ?? "-"
         let timing = "in \(ELVLogFormat.milliseconds(trace.duration))ms"
-        let privateInput = input.map { "input=\($0.absoluteString)" }
+        func privateInput() -> String? {
+            input.map { "input=\($0.absoluteString)" }
+        }
 
         switch result {
         case let .record(record):
@@ -47,27 +49,27 @@ enum ELVRunLog {
             }
             line += " \(timing)"
             if trace.isDegraded || missedCapture {
-                ELVLog.warning(.fetch, line, private: privateInput)
+                ELVLog.diagnostic(.warning, .fetch, line, private: privateInput())
             } else {
-                ELVLog.info(.fetch, line, private: privateInput)
+                ELVLog.diagnostic(.info, .fetch, line, private: privateInput())
             }
             for miss in trace.fieldMisses {
                 ELVLog.debug(.extract, "Field \(miss.field) missed on source=\(record.sourceId); tried \(miss.candidates.joined(separator: ", "))")
             }
-            ELVLog.debug(.extract, "Record source=\(record.sourceId) kind=\(record.kind) fields=\(record.fields.count)", private: fieldDump(record))
+            ELVLog.diagnostic(.debug, .extract, "Record source=\(record.sourceId) kind=\(record.kind) fields=\(record.fields.count)", private: fieldDump(record))
         case .unrecognized:
-            ELVLog.info(.fetch, "Unrecognized host=\(host): no source matched and no floor ran \(timing)", private: privateInput)
+            ELVLog.diagnostic(.info, .fetch, "Unrecognized host=\(host): no source matched and no floor ran \(timing)", private: privateInput())
         case let .failed(failure, sourceId):
             let owner = sourceId ?? (trace.sourceIds.last ?? "-")
             if failure == ELVPipeline.cancelledMarker {
-                ELVLog.debug(.fetch, "Resolve cancelled source=\(owner) host=\(host) \(timing)", private: privateInput)
+                ELVLog.diagnostic(.debug, .fetch, "Resolve cancelled source=\(owner) host=\(host) \(timing)", private: privateInput())
                 return
             }
             let line = "Resolve failed source=\(owner) host=\(host) failure=\(failure.logSummary) steps=\(trace.steps.count) \(timing)"
             if case .formatDrift = failure {
-                ELVLog.warning(.fetch, line, private: privateInput)
+                ELVLog.diagnostic(.warning, .fetch, line, private: privateInput())
             } else {
-                ELVLog.error(.fetch, line, private: privateInput)
+                ELVLog.diagnostic(.error, .fetch, line, private: privateInput())
             }
         }
     }
@@ -92,16 +94,16 @@ enum ELVRunLog {
         line += " in \(ELVLogFormat.milliseconds(result.duration))ms"
         let privateCursor = result.state.nextURL.map { "next=\($0)" }
         for skipped in result.skippedPages {
-            ELVLog.warning(.enumerate, "Walk skipped a page source=\(sourceId) failure=\(skipped.failure.logSummary)", private: "page=\(skipped.url)")
+            ELVLog.diagnostic(.warning, .enumerate, "Walk skipped a page source=\(sourceId) failure=\(skipped.failure.logSummary)", private: "page=\(skipped.url)")
         }
         guard let failure = result.failure else {
-            ELVLog.notice(.enumerate, line, private: privateCursor)
+            ELVLog.diagnostic(.notice, .enumerate, line, private: privateCursor)
             return
         }
         if failure == ELVPipeline.cancelledMarker {
-            ELVLog.debug(.enumerate, "\(line) (cancelled)", private: privateCursor)
+            ELVLog.diagnostic(.debug, .enumerate, "\(line) (cancelled)", private: privateCursor)
         } else {
-            ELVLog.error(.enumerate, "\(line) failure=\(failure.logSummary)", private: privateCursor)
+            ELVLog.diagnostic(.error, .enumerate, "\(line) failure=\(failure.logSummary)", private: privateCursor)
         }
     }
 
@@ -117,7 +119,7 @@ enum ELVRunLog {
         if let extracted = step.extracted { parts.append("extracted=\(extracted)") }
         if !step.notes.isEmpty { parts.append("notes=[\(step.notes.joined(separator: "; "))]") }
         parts.append("in \(ELVLogFormat.milliseconds(step.duration))ms")
-        ELVLog.debug(category, parts.joined(separator: " "), private: step.finalURL.map { "final=\($0.absoluteString)" })
+        ELVLog.diagnostic(.debug, category, parts.joined(separator: " "), private: step.finalURL.map { "final=\($0.absoluteString)" })
     }
 
     /// Why a record is degraded, step by step, in public terms.
@@ -168,9 +170,14 @@ extension ELVFetchFailure {
         case .unauthenticated: "unauthenticated"
         case .timeout: "timeout"
         case .offline: "offline"
-        case let .formatDrift(reason): "formatDrift: \(reason)"
+        #if DEBUG
+            case let .formatDrift(reason): "formatDrift: \(reason)"
+            case let .egressBlocked(reason): "egressBlocked: \(reason)"
+        #else
+            case .formatDrift: "formatDrift"
+            case .egressBlocked: "egressBlocked"
+        #endif
         case .invalidURL: "invalidURL"
-        case let .egressBlocked(reason): "egressBlocked: \(reason)"
         }
     }
 }

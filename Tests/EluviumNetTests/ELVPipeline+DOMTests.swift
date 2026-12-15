@@ -25,13 +25,299 @@ private final class StubDOMRenderer: ELVDOMRendering, @unchecked Sendable {
 }
 
 private struct FailingHTTPFetcher: ELVFetching {
+    var status = 403
+
     func fetch(_: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
-        throw ELVFetchFailure.blocked(status: 403)
+        throw ELVFetchFailure.blocked(status: status)
     }
 }
 
 @Suite("DOM pipeline")
 struct ELVPipelineDOMTests {
+    private struct RedirectedPage: ELVFetching {
+        let url: URL
+        let html: String
+
+        func fetch(_: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            ELVFetchResponse(finalURL: url, status: 200, data: Data(html.utf8), bodyText: html, truncated: false)
+        }
+    }
+
+    @Test(arguments: ["/new-york-city-l59/museums-exhibitions-tc132/", "/new-york-l59/different-trip-t12345/", "/en/new-york-l59/renamed-trip-t53542/"])
+    func `a tour redirect must keep its original identity before the page can enrich the record`(path: String) async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let source = try #require(pack.source(withId: "gyg.tour"))
+        let example = try #require(source.examples.first { $0.input.contains("t53542/") })
+        let input = try #require(URL(string: example.input))
+        let target = try #require(URL(string: "https://www.getyourguide.com" + path))
+        let html = """
+        <script type="application/ld+json">
+        {"@type":"Product","name":"Museum visit","offers":{"price":"17.00","priceCurrency":"USD"},"aggregateRating":{"ratingValue":4.6}}
+        </script>
+        """
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: target, html: html, cssResults: [:], settled: true))
+        let pipeline = ELVPipeline(pack: pack, fetcher: RedirectedPage(url: target, html: html), domRenderer: renderer)
+        let run = await pipeline.run(url: input)
+        guard case let .record(record) = run.result else {
+            Issue.record("Expected the tour record")
+            return
+        }
+        #expect(record.externalId == "53542")
+        #expect(record.identities == [ELVIdentity(namespace: "gyg.tour", value: "53542", origin: .declared)])
+        if path.hasSuffix("-t53542/") {
+            #expect(record.fields["placeName"] == .text("Museum visit"))
+            #expect(example.unmetExpectations(for: record).isEmpty)
+        } else {
+            #expect(record.sourceURL == input)
+            #expect(record.fields["label"] == pipeline.preview(input: ELVPastedInput(url: input)).record.fields["label"])
+            #expect(record.fields["price"] == nil)
+            #expect(record.fields["rating"] == nil)
+            #expect(record.fields["placeName"] == nil)
+            #expect(!example.unmetExpectations(for: record).isEmpty)
+            #expect(run.trace.steps.count == 3)
+            for step in run.trace.steps.dropFirst() {
+                #expect(step.outcome == .failed(.formatDrift("detail identity changed on redirect")))
+            }
+        }
+    }
+
+    @Test(arguments: ["", "?from=2027-01-08", "?from=2027-01-08&to=2027-01-13"])
+    func `hotel redirects cannot insert or change stay dates in either page pass`(query: String) async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let path = "https://www.hostelworld.com/pwa/hosteldetails.php/Hotel-Verde/Rome/12345"
+        let input = try #require(URL(string: path + query))
+        let landing = try #require(URL(string: path + "?from=2026-12-16&to=2026-12-17&guests=2"))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: landing, html: "<h1>Hotel Verde</h1>", cssResults: ["@h1": "Hotel Verde"], settled: true))
+        let pipeline = ELVPipeline(pack: pack, fetcher: RedirectedPage(url: landing, html: "<html></html>"), domRenderer: renderer)
+        let shared = pipeline.preview(input: ELVPastedInput(url: input)).record
+        let run = await pipeline.run(url: input)
+        let record = try #require(run.record)
+        #expect(run.trace.steps.map(\.outcome) == [.produced, .produced, .produced])
+        #expect(run.trace.steps.last?.finalURL == landing)
+        #expect(record.sourceURL == input)
+        #expect(record.fields["checkIn"] == shared.fields["checkIn"])
+        #expect(record.fields["checkOut"] == shared.fields["checkOut"])
+        #expect((record.fields["checkIn"] != nil) == query.contains("from="))
+        #expect((record.fields["checkOut"] != nil) == query.contains("to="))
+        #expect(record.fields["title"] == .text("Hotel Verde"))
+    }
+
+    @Test(arguments: ["expedia.lodging", "yelp.review", "klook.tour"])
+    func `blocked travel pages keep the URL record without retrying or passing a detail check`(id: String) async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let source = try #require(pack.source(withId: id))
+        let example = try #require(source.examples.first)
+        let url = try #require(URL(string: example.input))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: url, html: "<h1>Forbidden</h1>", cssResults: [:], settled: true))
+        for status in [403, 429] {
+            let pipeline = ELVPipeline(pack: pack, fetcher: FailingHTTPFetcher(status: status), domRenderer: renderer)
+            let run = await pipeline.run(url: url)
+            let record = try #require(run.record)
+            #expect(run.trace.steps.map(\.outcome) == [.produced, .failed(.blocked(status: status)), .declined])
+            #expect(renderer.lastRequest == nil)
+            #expect(record.fields["title"] != nil)
+            #expect(record.fields["placeName"] == nil)
+            #expect(example.unmetExpectations(for: record) == ["non-empty placeName (missing)"])
+        }
+    }
+
+    @Test
+    func `named shares survive blocked pages without claiming a verified name`() async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        for (id, marker, name) in [
+            ("expedia.lodging", "The-Savoy.h27158", "The Savoy"),
+            ("klook.tour", "695-tokyo-disney-resort", "Tokyo Disney Resort"),
+            ("yelp.review", "tartine-bakery", "Tartine Bakery"),
+        ] {
+            let source = try #require(pack.source(withId: id))
+            let example = try #require(source.examples.first { $0.input.contains(marker) })
+            let brand = try #require(source.title)
+            let input = try #require(ELVPastedInput.parse("Check out \(name) on \(brand)!\n\(example.input)"))
+            let pipeline = ELVPipeline(pack: pack, fetcher: FailingHTTPFetcher())
+            let blocked = await pipeline.run(input: input)
+            let record = try #require(blocked.record)
+            #expect(record.fields["title"] == .text(name))
+            #expect(record.fields["placeName"] == nil)
+            #expect(example.unmetExpectations(for: record) == ["non-empty placeName (missing)"])
+
+            let page = RedirectedPage(url: input.url, html: "<h1>Verified venue</h1>")
+            let success = await ELVPipeline(pack: pack, fetcher: page).run(input: input)
+            #expect(success.record?.fields["title"] == .text("Verified venue"))
+            #expect(success.record?.fields["placeName"] == .text("Verified venue"))
+        }
+    }
+
+    @Test
+    func `a Klook activity ID remains an identity even when the title is unavailable`() async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let url = try #require(URL(string: "https://www.klook.com/en-US/activity/12345/?ref=travel"))
+        let html = #"<h1>Forbidden</h1><meta property="og:image" content="https://example.org/error.png">"#
+        let pipeline = ELVPipeline(pack: pack, fetcher: RedirectedPage(url: url, html: html))
+        let run = await pipeline.run(url: url)
+        let record = try #require(run.record)
+        #expect(record.externalId == "12345")
+        #expect(record.identities == [ELVIdentity(namespace: "klook.activity", value: "12345", origin: .declared)])
+        #expect(record.fields["title"] == nil)
+        #expect(record.fields["label"] == .text("Klook"))
+        #expect(record.fields["placeName"] == nil)
+        #expect(record.fields["image"] == nil)
+    }
+
+    @Test
+    func `a trail retains its region when blocked and still needs statistics to pass`() async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let source = try #require(pack.source(withId: "alltrails.trail"))
+        let example = try #require(source.examples.first { $0.input.contains("lisboa--6") })
+        let url = try #require(URL(string: example.input))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: url, html: "<html></html>", cssResults: [:], settled: false))
+        for status in [429, 403] {
+            let pipeline = ELVPipeline(pack: pack, fetcher: FailingHTTPFetcher(status: status), domRenderer: renderer)
+            let run = await pipeline.run(url: url)
+            let record = try #require(run.record)
+            #expect(record.fields["title"] == .text("Praia Da Ursa Cabo Da Roca"))
+            #expect(record.fields["locality"] == .text("Lisboa, PT"))
+            #expect(example.unmetExpectations(for: record).count == 4)
+            #expect(run.trace.steps.map(\.outcome) == [.produced, .failed(.blocked(status: status)), .declined])
+            #expect(renderer.lastRequest == nil)
+        }
+    }
+
+    @Test
+    func `a blocked trail retains the shared name and explicitly supplied stats`() async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let url = try #require(URL(string: "https://www.alltrails.com/trail/portugal/lisboa--6/coastal-loop"))
+        let input = try #require(ELVPastedInput.parse("""
+        Coastal Loop on AllTrails
+        Moderate · 5,3 km · 1 hr 45 min · 4,7 ★
+        \(url.absoluteString)
+        """))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: url, html: "<h1>Forbidden</h1>", cssResults: [:], settled: true))
+        let pipeline = ELVPipeline(pack: pack, fetcher: FailingHTTPFetcher(), domRenderer: renderer)
+        let run = await pipeline.run(input: input)
+        let record = try #require(run.record)
+        #expect(run.trace.steps.map(\.outcome) == [.produced, .failed(.blocked(status: 403)), .declined])
+        #expect(renderer.lastRequest == nil)
+        #expect(record.fields["title"] == .text("Coastal Loop"))
+        #expect(record.fields["locality"] == .text("Lisboa, PT"))
+        #expect(record.fields["distance"] == .text("5,3 km"))
+        #expect(record.fields["duration"] == .text("1 hr 45 min"))
+        #expect(record.fields["difficulty"] == .text("Moderate"))
+        #expect(record.fields["rating"] == .rating(value: 4.7, scale: 0 ... 5))
+        #expect(record.fields["trailStatSources"] == .text("share"))
+        #expect(record.fields["placeName"] == nil)
+    }
+
+    @Test
+    func `a thin successful trail page can still render stats and outvote the rounded shared score`() async throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+        let url = try #require(URL(string: "https://www.alltrails.com/trail/us/california/beach-trail"))
+        let input = try #require(ELVPastedInput.parse("Beach Trail on AllTrails · 2.3 mi · 4.5 ★ \(url.absoluteString)"))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(
+            finalURL: url, html: "<h1>Beach Trail</h1>",
+            cssResults: ["@h1": "Beach Trail", "@body": "Beach Trail\n4.6 (273 reviews)\nEasy · 2.3 mi · Est. 50 min"], settled: true
+        ))
+        let pipeline = ELVPipeline(pack: pack, fetcher: RedirectedPage(url: url, html: "<html></html>"), domRenderer: renderer)
+        let run = await pipeline.run(input: input)
+        let record = try #require(run.record)
+        #expect(renderer.lastRequest != nil)
+        #expect(record.fields["difficulty"] == .text("Easy"))
+        #expect(record.fields["duration"] == .text("50 min"))
+        #expect(record.fields["rating"] == .rating(value: 4.6, scale: 0 ... 5))
+    }
+
+    private func mapRetryPack() throws -> ELVLoadedPack {
+        // Exercise the MapKit source's transport rule without registering a
+        // platform searcher in the process-wide native op registry.
+        let data = Data(#"""
+        {"schemaVersion":1,"packVersion":"test","sources":[{
+          "id":"gmaps.place.mapkit","kind":"place","match":{"host":"www.google.com","path":"/maps/**"},
+          "fetch":{"mode":"composite","steps":[
+            {"mode":"none"},
+            {"mode":"http","url":"{origin}","fields":[
+              {"name":"metaName","candidates":[{"from":{"meta":"og:title"}}]},
+              {"name":"image","candidates":[{"from":{"meta":"og:image"},"as":"image"}]},
+              {"name":"address","candidates":[{"from":{"meta":"address"}}]}
+            ]},
+            {"mode":"dom","url":"{origin}","when":{"missingAny":["metaName"]},"fields":[
+              {"name":"metaName","candidates":[{"from":{"meta":"og:title"}}]},
+              {"name":"image","candidates":[{"from":{"meta":"og:image"},"as":"image"}]},
+              {"name":"address","candidates":[{"from":{"meta":"address"}}]}
+            ]}
+          ]},
+          "fields":[{"name":"geo","candidates":[{"from":{"native":"maps.pinCoordinate@1"},"select":"geo"}]}]
+        }]}
+        """#.utf8)
+        return try ELVPackLoader.load(embedded: data, capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
+    }
+
+    private actor FeatureFetcher: ELVFetching {
+        private(set) var requested: [URL] = []
+        let page: String
+
+        init(page: String) {
+            self.page = page
+        }
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            requested.append(url)
+            let html = requested.count == 1 ? "<html></html>" : page
+            return ELVFetchResponse(finalURL: url, status: 200, data: Data(html.utf8), bodyText: html, truncated: false)
+        }
+    }
+
+    @Test(arguments: ["thin", "complete", "other", "distant"])
+    func `a pinned share fetches only missing details from a new matching feature and keeps its original pin`(variant: String) async throws {
+        let base = "https://www.google.com/maps/place/"
+        let input = try #require(URL(string: base + "Tokyo+Tower/data=!8m2!3d35.6585805!4d139.7454329"))
+        let slug = variant == "other" ? "Other+Tower" : "Tokyo+Tower"
+        let point = variant == "distant" ? "36.6" : "35.65861"
+        let target = try #require(URL(string: base + slug + "/data=!1s0x12:0x34!8m2!3d" + point + "!4d139.7454"))
+        let heading = #"<meta property="og:title" content="Tokyo Tower">"#
+        let page = heading + #"<meta name="address" content="4 Chome"><meta property="og:image" content="https://lh3.googleusercontent.com/p/test">"#
+        let fetcher = FeatureFetcher(page: page)
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: target, html: variant == "complete" ? page : heading, cssResults: [:], settled: true, canonicalURL: target))
+        let pipeline = try ELVPipeline(pack: mapRetryPack(), fetcher: fetcher, domRenderer: renderer)
+        let run = await pipeline.run(url: input)
+        let record = try #require(run.record)
+        #expect(record.sourceURL == input)
+        #expect(record.fields["geo"] == .geo(latitude: 35.6585805, longitude: 139.7454329))
+        let expected = variant == "thin" ? [input, target] : [input]
+        #expect(await fetcher.requested == expected)
+        if variant == "thin" || variant == "complete" {
+            #expect(record.fields["address"] == .text("4 Chome"))
+            #expect(record.fields["image"] != nil)
+        } else {
+            #expect(record.fields["metaName"] == nil)
+            #expect(record.fields["image"] == nil)
+        }
+    }
+
+    @Test(arguments: ["Golden+Gate+Bridge", "", "Other+Venue"])
+    func `a map retry keeps the shared pin and only accepts metadata for the requested place`(slug: String) async throws {
+        let pack = try mapRetryPack()
+        let base = "https://www.google.com/maps/place/"
+        let path = "/@37.8199286,-122.4782551,17z"
+        let retry = base + "Golden+Gate+Bridge" + path
+        let input = try #require(URL(string: retry + "/data=!8m2!3d37.8199286!4d-122.4782551"))
+        let landing = try #require(URL(string: base + slug + path + "?hl=en"))
+        let page = #"<meta property="og:title" content="Golden Gate Bridge"><meta property="og:image" content="https://lh3.googleusercontent.com/p/test">"#
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: landing, html: page, cssResults: [:], settled: true))
+        let pipeline = ELVPipeline(pack: pack, fetcher: RedirectedPage(url: input, html: "<html></html>"), domRenderer: renderer)
+        let run = await pipeline.run(url: input)
+        let record = try #require(run.record)
+        #expect(renderer.lastRequest?.url.absoluteString == "https://maps.google.com/maps?q=Golden+Gate+Bridge")
+        #expect(record.sourceURL == input)
+        #expect(record.fields["geo"] == .geo(latitude: 37.8199286, longitude: -122.4782551))
+        if slug == "Golden+Gate+Bridge" {
+            #expect(record.fields["metaName"] == .text("Golden Gate Bridge"))
+            #expect(record.fields["image"] != nil)
+        } else {
+            #expect(record.fields["metaName"] == nil)
+            #expect(record.fields["image"] == nil)
+            #expect(run.trace.steps.last?.outcome == .failed(.formatDrift("map place identity changed on redirect")))
+        }
+    }
+
     private let domPackJSON = """
     {
       "schemaVersion": 1, "packVersion": "test",
@@ -261,14 +547,42 @@ struct ELVPipelineDOMTests {
 /// gmaps.place, which owns the `!3d!4d` pin.
 @Suite("Canonical capture pipeline")
 struct ELVCanonicalCapturePipelineTests {
-    private func starterPipeline(renderer: StubDOMRenderer) throws -> ELVPipeline {
+    private func starterPipeline(renderer: StubDOMRenderer, fetcher: any ELVFetching = FailingHTTPFetcher()) throws -> ELVPipeline {
         let pack = try ELVPackLoader.load(
             embedded: ELVStarterPack.data,
             capabilities: ELVCapabilities(fetchModes: ["http", "json", "archive", "feed", "dom"], binaryVersion: "0.1")
         )
-        // gmaps.share renders through the stub and gmaps.place is
-        // URL-only (`none`), so the HTTP fetcher must never fire.
-        return ELVPipeline(pack: pack, fetcher: FailingHTTPFetcher(), domRenderer: renderer)
+        return ELVPipeline(pack: pack, fetcher: fetcher, domRenderer: renderer)
+    }
+
+    private struct CapturedPage: ELVFetching {
+        let target: URL
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            #expect(url == target)
+            let html = """
+            <meta property="og:title" content="Grand Prismatic Spring Overlook">
+            <meta property="og:image" content="https://lh3.googleusercontent.com/p/overlook">
+            """
+            return ELVFetchResponse(finalURL: target, status: 200, data: Data(html.utf8), bodyText: html, truncated: false)
+        }
+    }
+
+    @Test
+    func `Google reads metadata from the identified capture and keeps the matching share locality`() async throws {
+        let target = try #require(URL(string: "https://www.google.com/maps/place/Grand+Prismatic+Spring+Overlook/data=!1s0x12:0x34!8m2!3d44.5251!4d-110.8382"))
+        let renderer = StubDOMRenderer(result: ELVDOMResult(finalURL: target, html: "", cssResults: [:], settled: false, canonicalURL: target))
+        let pipeline = try starterPipeline(renderer: renderer, fetcher: CapturedPage(target: target))
+        let share = try #require(URL(string: "https://maps.google.com/?q=Grand+Prismatic+Spring+Overlook,+Yellowstone+National+Park,+WY"))
+        let run = await pipeline.run(url: share)
+        let record = try #require(run.record)
+        #expect(record.sourceURL == target)
+        #expect(record.fields["geo"] == .geo(latitude: 44.5251, longitude: -110.8382))
+        #expect(record.fields["locality"] == .text("Yellowstone National Park, WY"))
+        #expect(record.fields["metaName"] == .text("Grand Prismatic Spring Overlook"))
+        #expect(record.fields["image"] != nil)
+        let another = try #require(URL(string: "https://maps.google.com/?q=Other+Place,+Singapore"))
+        #expect(ELVRequestLocalization.googleShareLocality(another, canonical: target) == nil)
     }
 
     @Test

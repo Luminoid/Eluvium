@@ -86,7 +86,7 @@ public enum ELVExtractor {
             for (index, candidate) in field.candidates.enumerated() {
                 let evaluated = try await evaluateAsyncKeepingFailure(candidate, context: context, memo: &memo)
                 if let failure = evaluated.failure {
-                    ELVLog.debug(.extract, "Native op \(failure.op) failed for field \(field.name)", error: failure.error)
+                    ELVLog.diagnostic(.debug, .extract, "Native op \(failure.op) failed for field \(field.name)", error: failure.error)
                     opFailures.append(ELVNativeOpFailure(field: field.name, op: failure.op, error: ELVLog.describe(failure.error).summary))
                 }
                 guard let value = evaluated.value, !value.isEmpty else { continue }

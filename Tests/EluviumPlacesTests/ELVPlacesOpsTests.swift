@@ -89,6 +89,91 @@ struct ELVPlacesOpsTests {
 
     // MARK: - The starter pack's mapkit place flow
 
+    private actor IdentifiedSearch: ELVIdentifiedPlaceSearching {
+        private(set) var requests: [String] = []
+
+        func identified(_ id: String) async throws -> ELVGeocodedPlace? {
+            requests.append(id)
+            var place = ELVGeocodedPlace(name: "Tokyo Tower", latitude: 35.6586, longitude: 139.7454, address: "Minato, Tokyo, Japan")
+            place.placeID = "I123"
+            return place
+        }
+
+        func search(_: String, near _: ELVAnchorLadder.Point?, radiusMeters _: Double) async throws -> [ELVGeocodedPlace] {
+            Issue.record("The ID fallback must not search by name")
+            return []
+        }
+    }
+
+    @Test
+    func `Apple ID-only cards fill missing details once and reject other identifiers`() async throws {
+        let backend = IdentifiedSearch()
+        ELVPlacesOps.register(searcher: backend)
+        let (source, _) = try starterSource("applemaps.place.mapkit")
+        let fields = try #require(source.fetch?.resolvedSteps.last?.fields)
+        let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
+        let markup = #"<meta property="og:title" content="Tower on Apple Maps">"#
+        let context = ELVExtractionContext(url: url, document: ELVDocument(html: markup))
+        let result = try await ELVExtractor.extractAsync(fields: fields, context: context)
+        #expect(result.values["metaName"] == .text("Tower"))
+        #expect(result.values["pageAddress"] == .text("Minato, Tokyo, Japan"))
+        #expect(result.values["pageGeo"] == .geo(latitude: 35.6586, longitude: 139.7454))
+        let complete = """
+        <script type="application/ld+json">
+        {"@type":"TouristAttraction","name":"Tower","address":"Tokyo, Japan","geo":{"latitude":35.6586,"longitude":139.7454}}
+        </script>
+        """
+        let page = ELVExtractionContext(url: url, document: ELVDocument(html: complete))
+        let filled = try await ELVExtractor.extractAsync(fields: fields, context: page)
+        #expect(filled.values["pageAddress"] == .text("Tokyo, Japan"))
+        for link in ["maps://place?place-id=I123", "https://example.org/place?place-id=I123", "https://maps.apple.com/place?place-id=I123&coordinate=1,2"] {
+            let input = try #require(URL(string: link))
+            let skipped = try await ELVExtractor.extractAsync(fields: fields, context: ELVExtractionContext(url: input))
+            #expect(skipped.values["pageGeo"] == nil)
+        }
+        #expect(await backend.requests == ["I123"])
+        let different = try #require(URL(string: "https://maps.apple.com/place?place-id=I999"))
+        let wrong = try await ELVExtractor.extractAsync(fields: fields, context: ELVExtractionContext(url: different))
+        #expect(wrong.values["pageAddress"] == nil)
+        #expect(wrong.values["pageGeo"] == nil)
+        #expect(await backend.requests == ["I123", "I999"])
+    }
+
+    @Test
+    func `a Golden Gate Bridge search cannot borrow a similarly named park's address`() async throws {
+        let park = ELVGeocodedPlace(
+            name: "Century Golden Bridge Park", latitude: 24.48, longitude: 118.1, address: "101 Jinqiao Road",
+            locality: "Xiamen", phone: "123", category: "Park", region: "Fujian", isoCountryCode: "CN"
+        )
+        ELVPlacesOps.register(searcher: StubSearch(results: [park]))
+        let (source, _) = try starterSource("applemaps.place.mapkit")
+        let url = try #require(URL(string: "https://maps.apple.com/?q=Golden+Gate+Bridge"))
+        let context = ELVExtractionContext(url: url)
+        let result = try await ELVExtractor.extractAsync(fields: source.fields, context: context)
+        let record = ELVAssembler.assemble(source: source, context: context, preExtracted: result)
+        #expect(record.fields["label"] == .text("Golden Gate Bridge"))
+        for field in ["address", "locality", "placeCountryCode", "phone", "poiCategory", "geo", "mapKitName"] {
+            #expect(record.fields[field] == nil, "\(field)")
+        }
+    }
+
+    @Test
+    func `Apple keeps the address separate from the city and the two names`() async throws {
+        let tower = ELVGeocodedPlace(name: "Tokyo Tower", latitude: 35.6586, longitude: 139.7454, address: "Tokyo Tower", locality: "Minato", isoCountryCode: "JP")
+        ELVPlacesOps.register(searcher: StubSearch(results: [tower]))
+        let (source, pack) = try starterSource("applemaps.place.mapkit")
+        let input = try #require(ELVPastedInput.parse("https://maps.apple.com/place?name=東京タワー&address=4%20Chome,%20Tokyo,%20Japan&coordinate=35.6586,139.7454"))
+        #expect(pack.registry.recognize(input.url)?.sourceId == source.id)
+        let context = ELVExtractionContext(url: input.url)
+        let result = try await ELVExtractor.extractAsync(fields: source.fields, context: context)
+        let record = ELVAssembler.assemble(source: source, context: context, preExtracted: result)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(record.fields["address"] == .text("4 Chome, Tokyo, Japan"))
+        #expect(record.fields["locality"] == .text("Minato"))
+        #expect(record.fields["placeCountryCode"] == .text("JP"))
+    }
+
     private let benu = ELVGeocodedPlace(
         name: "Benu",
         latitude: 37.7855, longitude: -122.3994,
@@ -120,6 +205,7 @@ struct ELVPlacesOpsTests {
         // The URL's own pin stands (the place IS where the link points); the
         // match fills what the URL lacked.
         #expect(result.values["geo"] == .geo(latitude: 37.7854, longitude: -122.3993))
+        #expect(result.values["mapKitName"] == .text("Benu"))
         #expect(result.values["address"] == .text("22 Hawthorne St, San Francisco"))
         // A place-path URL with no comma segments has no URL-derived
         // locality; the lookup's placemark fills it (the COIN DE RUE case).
@@ -152,6 +238,7 @@ struct ELVPlacesOpsTests {
         let result = try await ELVExtractor.extractAsync(fields: source.fields, context: ELVExtractionContext(url: url))
         #expect(result.values["title"] == .text("Benu"))
         // The viewport-biased lookup serves metadata only.
+        #expect(result.values["mapKitName"] == nil)
         #expect(result.values["address"] == .text("22 Hawthorne St, San Francisco"))
         #expect(result.values["phone"] == .text("+1 415-685-4860"))
         // Viewport biases, never pins (geo.anchorLadder).
@@ -161,6 +248,36 @@ struct ELVPlacesOpsTests {
 }
 
 extension ELVPlacesOpsTests {
+    @Test
+    func `a place ID requires one named POI close to the shared pin`() async throws {
+        var tower = ELVGeocodedPlace(name: "Tokyo Tower", latitude: 35.6586, longitude: 139.7454, category: "MKPOICategoryLandmark")
+        tower.placeID = "I1234567890ABCDEF"
+        let input = ["name": "Tokyo Tower", "urlLat": "35.6586", "urlLng": "139.7454"]
+        func placeID(_ results: [ELVGeocodedPlace], for input: [String: String]) async throws -> ELVValue? {
+            ELVPlacesOps.register(searcher: StubSearch(results: results))
+            let op = try #require(ELVNativeOps.lookupAsync("place.mapKitLookup@2"))
+            return try await op(input, ELVExtractionContext())?["placeID"]
+        }
+
+        let exact = try await placeID([tower], for: input)
+        #expect(exact == .text("I1234567890ABCDEF"))
+        let translated = try await placeID([tower], for: ["name": "東京タワー", "urlLat": "35.6586", "urlLng": "139.7454"])
+        #expect(translated == exact)
+        let viewport = try await placeID([tower], for: ["name": "Tokyo Tower", "viewportLat": "35.6586", "viewportLng": "139.7454"])
+        #expect(viewport == nil)
+        let unanchored = try await placeID([tower], for: ["name": "Tokyo Tower"])
+        #expect(unanchored == nil)
+        let distant = try await placeID([tower], for: ["name": "Tokyo Tower", "urlLat": "35.66", "urlLng": "139.7454"])
+        #expect(distant == nil)
+        var other = tower
+        other.placeID = "I1234567890ABCDE0"
+        let ambiguous = try await placeID([other, tower], for: input)
+        #expect(ambiguous == nil)
+        tower.category = nil
+        let address = try await placeID([tower], for: input)
+        #expect(address == nil)
+    }
+
     @Test
     func `the v2 op emits a geo only off a trusted anchor`() async throws {
         let lake = ELVGeocodedPlace(name: "Jenny Lake", latitude: 43.7520, longitude: -110.7270, phone: "+1 307", category: "MKPOICategoryNationalPark", region: "WY")

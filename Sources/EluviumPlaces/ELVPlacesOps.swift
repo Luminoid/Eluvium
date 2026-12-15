@@ -89,10 +89,19 @@ public enum ELVPlacesOps {
     /// clamps them). Outputs `geo` + `origin` only when a trusted anchor
     /// vouched for the coordinate, plus the match's `name`, `address`,
     /// `locality` ("City, Region"; the reverse-geocoded anchor's on a
-    /// miss), `phone`, and raw `category`.
+    /// miss), `phone`, and raw `category`. Only a nearby, unambiguous POI
+    /// match on a trusted anchor can return its Apple `placeID`.
     private static func registerMapKitLookupV2(searcher: any ELVPlaceSearching, geocoder: (any ELVGeocoding)?) {
         let resolver = ELVPlaceResolver(searcher: searcher)
-        ELVNativeOps.registerAsync("place.mapKitLookup", version: 2) { input, _ in
+        ELVNativeOps.registerAsync("place.mapKitLookup", version: 2) { input, context in
+            if input["appleID"] == "page" {
+                guard let url = context.url, let id = ELVRequestLocalization.appleLookupID(url), let place = try await resolver.identified(id) else { return nil }
+                if case let .geo(latitude, longitude) = context.fields["pageGeo"],
+                   ELVPlaceMatcher.distanceMeters(fromLatitude: latitude, longitude: longitude, toLatitude: place.latitude, longitude: place.longitude) > 500 { return nil }
+                var fields: [String: ELVValue] = ["name": .text(place.name), "geo": .geo(latitude: place.latitude, longitude: place.longitude)]
+                if let address = ELVPlaceNames.distinct(place.address, from: place.name) { fields["address"] = .text(address) }
+                return fields
+            }
             guard let name = input["name"], !name.isEmpty else { return nil }
             let policy = ELVPlaceLookupPolicy(
                 pinMeters: input["pinMeters"].flatMap(Double.init) ?? 50000,
@@ -112,9 +121,14 @@ public enum ELVPlacesOps {
                 outputs["geo"] = .geo(latitude: point.latitude, longitude: point.longitude)
             }
             if let origin = resolution.origin { outputs["origin"] = .text(origin.rawValue) }
+            if let country = ELVCountry.code(for: resolution.place?.isoCountryCode) ?? resolution.anchorCountryCode {
+                outputs["countryCode"] = .text(country)
+            }
+            if let id = resolution.verifiedPlaceID { outputs["placeID"] = .text(id) }
             if let place = resolution.place {
+                if resolution.origin != nil { outputs["anchoredName"] = .text(place.name) }
                 outputs["name"] = .text(place.name)
-                if let address = place.address { outputs["address"] = .text(address) }
+                if let address = ELVPlaceNames.distinct(place.address, from: place.name) { outputs["address"] = .text(address) }
                 if let locality = place.localitySubtitle { outputs["locality"] = .text(locality) }
                 if let phone = place.phone { outputs["phone"] = .text(phone) }
                 if let category = place.category { outputs["category"] = .text(category) }
@@ -132,7 +146,7 @@ public enum ELVPlacesOps {
     /// haversine math or MapKit.
     private static func point(_ input: [String: String], _ latKey: String, _ lngKey: String) -> ELVAnchorLadder.Point? {
         guard let lat = input[latKey].flatMap(Double.init), let lng = input[lngKey].flatMap(Double.init),
-              abs(lat) <= 90, abs(lng) <= 180, lat != 0 || lng != 0 else { return nil }
+              ELVPlaceLookupGuards.validCoordinate(lat, lng) else { return nil }
         return ELVAnchorLadder.Point(latitude: lat, longitude: lng)
     }
 }

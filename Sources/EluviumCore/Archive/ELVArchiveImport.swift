@@ -39,15 +39,14 @@ public enum ELVArchiveImporter {
         do {
             let imported = try importBody(source: source, data: data, maxBytes: maxBytes, format: format)
             let elapsed = ELVLogFormat.milliseconds(ContinuousClock.now - started)
-            ELVLog.notice(
-                .importer,
-                "Imported source=\(source.id) format=\(format) records=\(imported.records.count) of \(imported.scanned) rows bytes=\(data.count) in \(elapsed)ms",
-                private: "file=\(fileName)"
-            )
+            ELVLog.diagnostic(.notice,
+                              .importer,
+                              "Imported source=\(source.id) format=\(format) records=\(imported.records.count) of \(imported.scanned) rows bytes=\(data.count) in \(elapsed)ms",
+                              private: "file=\(fileName)")
             return imported.records
         } catch {
             let elapsed = ELVLogFormat.milliseconds(ContinuousClock.now - started)
-            ELVLog.error(.importer, "Import failed source=\(source.id) format=\(format) bytes=\(data.count) in \(elapsed)ms", private: "file=\(fileName)", error: error)
+            ELVLog.diagnostic(.error, .importer, "Import failed source=\(source.id) format=\(format) bytes=\(data.count) in \(elapsed)ms", private: "file=\(fileName)", error: error)
             throw error
         }
     }

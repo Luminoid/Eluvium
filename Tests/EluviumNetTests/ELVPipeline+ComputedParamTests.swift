@@ -122,10 +122,8 @@ struct ELVPipelineComputedParamTests {
             Issue.record("Expected a record, got \(result)")
             return
         }
-        // One fetch: the place page's metas, read by the scoped meta step,
-        // and the classifier routed the segments; the URL named nothing, so
-        // the page's name is the label.
-        #expect(fetcher.requestedURLs.count == 1)
+        // A missing photo triggers one retry. Metadata survives both passes.
+        #expect(fetcher.requestedURLs.count == 2)
         #expect(record.sourceId == "gmaps.place")
         #expect(record.externalId == "0x808f7fc5d3d0f0f9:0x3a0e2")
         #expect(record.fields["label"] == .text("Benu"))
@@ -133,6 +131,292 @@ struct ELVPipelineComputedParamTests {
         #expect(record.fields["category"] == .text("food"))
         #expect(record.fields["rating"] == .rating(value: 4.6, scale: 0 ... 5))
         #expect(record.fields["address"] == .text("22 Hawthorne St, San Francisco"))
+    }
+
+    @Test
+    func `a thin coordinate only place retries with the name and keeps the original pin`() async throws {
+        let page = "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z"
+        let input = try #require(URL(string: page + "/data=!8m2!3d37.8199286!4d-122.4782551"))
+        let fetcher = HostFetcher(bodies: ["www.google.com": "<title>Google Maps</title>"])
+        let pipeline = try starterPipeline(fetcher: fetcher)
+        let run = await pipeline.run(url: input)
+        let record = try #require(run.record)
+        #expect(fetcher.requestedURLs == [input.absoluteString, page])
+        #expect(record.sourceURL == input)
+        #expect(record.fields["geo"] == .geo(latitude: 37.8199286, longitude: -122.4782551))
+        #expect(record.fields["image"] == nil)
+    }
+
+    private struct AppleCardFetcher: ELVFetching {
+        var redirectedID = "I123"
+        var cardID = "I123"
+        var alternatePinConflict = false
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            #expect(url.query == "place-id=I123")
+            let local = ELVRequestLocalization.language == "ja"
+            let name = local ? "東京タワー" : "Tokyo Tower"
+            let photo = local ? "local" : "tower"
+            let page = try #require(URL(string: "https://maps.apple.com.cn/place?place-id=" + redirectedID))
+            let latitude = alternatePinConflict && local ? 30.0 : 35.6586
+            let value = #"""
+            {"placeId":"\#(cardID)","name":"\#(name)","location":{"latitude":\#(latitude),"longitude":139.7454},
+             "formattedAddressLines":["4 Chome","Tokyo, Japan"],"image":["https://maps.apple.com/staticmap","https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/\#(photo).jpg"]}
+            """#
+            let cards = [["opts": ["placeRefinement": value]]]
+            let island = try JSONSerialization.data(withJSONObject: ["initialState": ["cards": cards]])
+            let json = try #require(String(data: island, encoding: .utf8))
+            var body = #"<script type="application/json" id="shell-props">\#(json)</script>"#
+            if cardID != "I123" || alternatePinConflict && local {
+                body += #"<meta property="og:title" content="Other"><meta property="og:image" content="https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/other.jpg">"#
+                body += #"<script type="application/ld+json">{"@type":"Place","name":"Other"}</script>"#
+            }
+            return ELVFetchResponse(finalURL: page, status: 200, data: Data(body.utf8), bodyText: body, truncated: false)
+        }
+    }
+
+    @Test
+    func `An ID-only Apple card keeps its original URL and adds the provider pin photo address and two names`() async throws {
+        let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
+        let pipeline = try starterPipeline(fetcher: AppleCardFetcher())
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
+        let record = try #require(run.record)
+        #expect(record.sourceURL == url)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(record.fields["geo"] == .geo(latitude: 35.6586, longitude: 139.7454))
+        #expect(record.fields["address"] == .text("4 Chome, Tokyo, Japan"))
+        #expect(record.fields["placeCountryCode"] == .text("JP"))
+        let photo = try #require(URL(string: "https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/tower.jpg"))
+        #expect(record.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+    }
+
+    @Test
+    func `Apple accepts matching object cards and structured place coordinates without a shared pin`() async throws {
+        let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
+        let pin = #"{"latitude":"35.6586","longitude":"139.7454"}"#
+        let card = #"{"placeId":"I123","name":"Tokyo Tower","formattedAddress":"Minato, Tokyo, Japan","location":\#(pin)}"#
+        let node = #"{"@type":"TouristAttraction","name":"Tokyo Tower","address":"Minato, Tokyo, Japan","geo":\#(pin)}"#
+        for body in [
+            #"<script id="shell-props">{"initialState":{"cards":[{"opts":{"placeRefinement":\#(card)}}]}}</script>"#,
+            #"<script id="shell-props">{"initialState":{"placeCache":{"I123":\#(card)}}}</script>"#,
+            #"<script type="application/ld+json">\#(node)</script>"#,
+        ] {
+            let pipeline = try starterPipeline(fetcher: HostFetcher(bodies: ["maps.apple.com": body]))
+            let run = await pipeline.run(url: url)
+            let record = try #require(run.record)
+            #expect(record.fields["label"] == .text("Tokyo Tower"))
+            #expect(record.fields["address"] == .text("Minato, Tokyo, Japan"))
+            #expect(record.fields["geo"] == .geo(latitude: 35.6586, longitude: 139.7454))
+        }
+    }
+
+    @Test
+    func `An Apple card can print the city and country together on a single postal line`() async throws {
+        let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
+        let value = #"{"placeId":"I123","name":"Climbing","formattedAddressLines":["218 Road, Jing'an, Shanghai China"]}"#
+        let cards = [["opts": ["placeRefinement": value]]]
+        let data = try JSONSerialization.data(withJSONObject: ["initialState": ["cards": cards]])
+        let json = try #require(String(data: data, encoding: .utf8))
+        let body = #"<script type="application/json" id="shell-props">\#(json)</script>"#
+        let pipeline = try starterPipeline(fetcher: HostFetcher(bodies: ["maps.apple.com": body]))
+        let run = await pipeline.run(url: url)
+        let record = try #require(run.record)
+        #expect(record.fields["placeCountryCode"] == .text("CN"))
+        #expect(record.fields["address"] == .text("218 Road, Jing'an, Shanghai China"))
+    }
+
+    @Test
+    func `An unrelated Apple card cannot replace the title pin or photo`() async throws {
+        for fetcher in [AppleCardFetcher(redirectedID: "I345"), AppleCardFetcher(cardID: "I345"), AppleCardFetcher()] {
+            let url = try #require(URL(string: "https://maps.apple.com/place?name=A%2BB&coordinate=30,110&place-id=I123&address=Tokyo%2C%20Japan"))
+            let pipeline = try starterPipeline(fetcher: fetcher)
+            let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
+            let record = try #require(run.record)
+            #expect(record.fields["label"] == .text("A+B"))
+            #expect(record.fields["geo"] == .geo(latitude: 30, longitude: 110))
+            #expect(record.fields["image"] == nil)
+            #expect(record.fields["originalPlaceName"] == nil)
+        }
+    }
+
+    @Test(arguments: ["coordinate=35.6586,139.7454&", ""])
+    func `The alternate Apple card must match the shared or primary pin`(query: String) async throws {
+        let url = try #require(URL(string: "https://maps.apple.com/place?\(query)place-id=I123"))
+        let pipeline = try starterPipeline(fetcher: AppleCardFetcher(alternatePinConflict: true))
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
+        let record = try #require(run.record)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == nil)
+        #expect(run.trace.steps.last?.notes.contains("local place name") == true)
+    }
+
+    @Test(arguments: ["maps.apple.com", "www.google.com"])
+    func `a shared local name and a place photo need no second request`(host: String) async throws {
+        let apple = host == "maps.apple.com"
+        let image = apple ? "https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/example/640x480.jpg" : "https://lh5.googleusercontent.com/p/example=w900"
+        let heading = apple ? "Tokyo Tower on Apple Maps" : "Tokyo Tower · 4.5★ · Landmark"
+        let html = """
+        <meta property="og:title" content="\(heading)">
+        <meta property="og:description" content="4 Chome, Tokyo, Japan">
+        <meta property="og:image" content="\(image)">
+        """
+        let fetcher = HostFetcher(bodies: [host: html])
+        let path = apple ? "/place?name=東京タワー&address=4%20Chome,%20Tokyo,%20Japan&coordinate=35.6586,139.7454" : "/maps/place/東京タワー/data=!3d35.6586!4d139.7454"
+        let input = try #require(ELVPastedInput.parse("https://\(host)\(path)"))
+        let pipeline = try starterPipeline(fetcher: fetcher)
+        let preview = pipeline.preview(input: input)
+        #expect(preview.pending.contains(.fetch))
+        #expect(preview.record.fields["label"] == .text("東京タワー"))
+        #expect(preview.record.fields["locality"] == nil)
+        if apple { #expect(preview.record.fields["address"] == .text("4 Chome, Tokyo, Japan")) }
+        let run = await pipeline.run(input: input)
+        guard case let .record(record) = run.result else {
+            Issue.record("Missing Maps record")
+            return
+        }
+        #expect(fetcher.requestedURLs.count == 1)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(record.fields["address"] == .text("4 Chome, Tokyo, Japan"))
+        #expect(record.fields["geo"] == .geo(latitude: 35.6586, longitude: 139.7454))
+        let photo = try #require(URL(string: image))
+        #expect(record.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+    }
+
+    @Test
+    func `a second language supplies only the original name even with a user label`() async throws {
+        let fetcher = LocalizedPlaceFetcher()
+        let pipeline = try starterPipeline(fetcher: fetcher)
+        let url = try #require(URL(string: "https://www.google.com/maps/place/Tokyo+Tower/data=!3d35.6586!4d139.7454"))
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") {
+            await pipeline.run(input: ELVPastedInput(url: url), userLabel: "Our first stop")
+        }
+        guard case let .record(record) = run.result else {
+            Issue.record("Missing bilingual record")
+            return
+        }
+        #expect(record.fields["label"] == .text("Our first stop"))
+        #expect(record.fields["metaName"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(record.fields["address"] == .text("4 Chome, Tokyo, Japan"))
+        #expect(fetcher.languages.withLock { $0 } == ["en", "ja"])
+    }
+
+    @Test
+    func `a thin Google page can still supply a local name for a pinned share without fetching an Apple search`() async throws {
+        let fetcher = LocalizedPlaceFetcher(thin: true)
+        let pipeline = try starterPipeline(fetcher: fetcher)
+        let url = try #require(URL(string: "https://www.google.com/maps/place/Tokyo+Tower/data=!3d35.6586!4d139.7454?hl=ja"))
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") {
+            await pipeline.run(url: url)
+        }
+        guard case let .record(record) = run.result else {
+            Issue.record("Expected a pinned share")
+            return
+        }
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(record.fields["image"] == nil)
+        #expect(record.fields["address"] == nil)
+        let apple = try #require(URL(string: "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454&hl=ja"))
+        _ = await ELVRequestLocalization.$requestedLanguage.withValue("en") {
+            await pipeline.run(url: apple)
+        }
+        #expect(fetcher.languages.withLock { $0 } == ["en", "en", "ja"])
+    }
+
+    @Test
+    func `The local name follows a successful Google retry and supersedes a foreign slug`() async throws {
+        let fetcher = LocalizedPlaceFetcher(retryOnly: true)
+        let pipeline = try starterPipeline(fetcher: fetcher)
+        let url = try #require(URL(string: "https://www.google.com/maps/place/Tour+de+Tokyo/data=!8m2!3d35.6586!4d139.7454"))
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
+        let record = try #require(run.record)
+        #expect(record.fields["label"] == .text("Tokyo Tower"))
+        #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
+        #expect(fetcher.languages.withLock { $0 } == ["en", "en", "ja"])
+    }
+
+    private enum RestaurantMode { case alias, bilingual, same, wrongRestaurant }
+
+    private final class RestaurantFetcher: ELVFetching {
+        let mode: RestaurantMode
+        let requests = Mutex<[String]>([])
+
+        init(_ mode: RestaurantMode) {
+            self.mode = mode
+        }
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            var page = ELVRequestLocalization.url(url)
+            requests.withLock { $0.append(page.absoluteString) }
+            let japanese = !page.path.hasPrefix("/en/")
+            if japanese, mode == .wrongRestaurant {
+                page = page.deletingLastPathComponent().appendingPathComponent("13000001")
+            }
+            let name = japanese && mode != .same ? "レペトワ" : "Repertoire"
+            var html = """
+            <script type="application/ld+json">{"@type":"Restaurant","name":"\(name)","address":{"addressCountry":"JP"}}</script>
+            """
+            if mode == .alias {
+                html += #"<h2 class="display-name"><span>Repertoire</span></h2> <span class="alias">(レペトワ)</span>"#
+            }
+            return ELVFetchResponse(finalURL: page, status: 200, data: Data(html.utf8), bodyText: html, truncated: false)
+        }
+    }
+
+    @Test
+    func `Tabelog uses the app language and only accepts a distinct original from the same restaurant`() async throws {
+        let path = "/tokyo/A1301/A130101/13002251/"
+        for mode in [RestaurantMode.alias, .bilingual, .same, .wrongRestaurant] {
+            let fetcher = RestaurantFetcher(mode)
+            let pipeline = try starterPipeline(fetcher: fetcher)
+            let prefix = mode == .alias ? "" : "/en"
+            let url = try #require(URL(string: "https://tabelog.com" + prefix + path))
+            let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") {
+                await pipeline.run(input: ELVPastedInput(url: url), userLabel: mode == .bilingual ? "Dinner" : nil)
+            }
+            guard case let .record(record) = run.result else {
+                Issue.record("Expected a restaurant")
+                return
+            }
+            #expect(record.sourceURL == url)
+            #expect(record.fields["placeName"] == .text("Repertoire"))
+            #expect(record.fields["label"] == .text(mode == .bilingual ? "Dinner" : "Repertoire"))
+            let expected: ELVValue? = mode == .alias || mode == .bilingual ? .text("レペトワ") : nil
+            #expect(record.fields["originalPlaceName"] == expected)
+            let requests = fetcher.requests.withLock { $0 }
+            let expectedPaths = mode == .alias ? ["/en" + path] : ["/en" + path, path]
+            #expect(requests == expectedPaths.map { "https://tabelog.com" + $0 })
+        }
+    }
+
+    private final class LocalizedPlaceFetcher: ELVFetching {
+        let languages = Mutex<[String]>([])
+        let thin: Bool
+        let retryOnly: Bool
+
+        init(thin: Bool = false, retryOnly: Bool = false) {
+            self.thin = thin
+            self.retryOnly = retryOnly
+        }
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            let language = ELVRequestLocalization.language
+            languages.withLock { $0.append(language) }
+            if (thin && language == "en") || (retryOnly && !url.path.contains("@35.6586,139.7454,17z")) {
+                let shell = "<title>Google Maps</title>"
+                return ELVFetchResponse(finalURL: url, status: 200, data: Data(shell.utf8), bodyText: shell, truncated: false)
+            }
+            let name = language == "ja" ? "東京タワー" : "Tokyo Tower"
+            let address = language == "ja" ? "東京都港区芝公園４丁目" : "4 Chome, Tokyo, Japan"
+            let body = """
+            <meta property="og:title" content="\(name) · \(address)">
+            <meta property="og:image" content="https://lh3.googleusercontent.com/p/example">
+            """
+            return ELVFetchResponse(finalURL: url, status: 200, data: Data(body.utf8), bodyText: body, truncated: false)
+        }
     }
 
     @Test

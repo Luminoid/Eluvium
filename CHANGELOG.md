@@ -9,10 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ELVPipeline` and `ELVIngestSession` can deliver intermediate records through `onUpdate` after the offline preview. `ELVPipelineRun.needsRetry` indicates an incomplete fetch.
+- Place records can include a distinct original name alongside the app-language name, with `ELVPlaceNames.distinct(_:from:)` for display after edits.
+- Apple Maps web place cards and structured place listings can supply a photo when available. Street addresses stay separate from place names and localities.
 - Dedicated Tabelog restaurant extraction and a Dianping share-name/link fallback.
 - App-language request localization for HTTP, short-link expansion, and browser rendering; Google Maps fetches use the global host and prefer localized page names.
 - Apple Maps `name`, `coordinate`, and `address` extraction, including literal plus signs, and Markdown share-link parsing.
 - Google Maps photo extraction from the Street View thumbnail host, with HTTP/browser retries for missing place metadata or images.
+- Place lookups reject ambiguous name matches, and tour links retain their identity after a redirect.
+- Agoda stays can derive checkout from the number of nights. AllTrails records can include a rating and statistics from the trail heading and description.
+- `ELVExample.expectedTextIfPresent` checks optional text fields for a conflicting value.
+- `ELVExample.expectedAbsent` flags unexpected fields, such as dates on a listing shared without a stay.
+- `ELVFetchStep.skipOnStatus` lets a composite plan decline a retry after specified response codes.
+- Regional Apple Maps place links, lodging and restaurant detail pages, and international trail regions supply additional place details when available.
 
 - **Pasted text as an input.** `ELVPastedInput.parse(_:)` reads text pasted into a title box strictly (a known scheme, or a bare host ending in a known TLD, so "Dinner.at" stays a title) and lifts the link out of a share blurb, keeping the text before it and the blurb without it; `ELVPastedInput.link(_:)` is the lenient reading for a link field. `ELVPastePolicy` sets the length cap, TLDs, schemes, and share-name separators; `ELVLoadedPack.pastePolicy` adds the app schemes the pack's sources claim. `ELVPipeline.run(input:userLabel:progress:)` and `ELVIngestSession.ingest(input:userLabel:progress:)` carry the blurb to every step (`run(url:)` and `ingest(url:)` forward to them).
 - **Offline preview.** `ELVLoadedPack.preview(_:userLabel:)` (also on `ELVPipeline` and, nonisolated, on `ELVIngestSession`) recognizes the input and fills every field the URL and the paste can, synchronously and with no I/O, and reports what a full run would add (`ELVPreviewPending`: redirect, fetch, platform lookup, floor). The `expanded:` handler on `run(input:)` and `ingest(input:)` delivers the preview of a short link's expanded target the moment the redirect resolves, so a host can show the name a short link hides while the rest of the run fetches.
@@ -23,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Catalog.** `booking.share`, `gmaps.directions`, `gmaps.applink`, `applemaps.place.mapkit`, `applemaps.applink`, `flighty.link`, `flighty.applink`, and `dining.reservations`.
 
 ### Changed
+
+- Release builds omit private values from logs and handler callbacks, including at the most verbose logging threshold.
+- Sessions using `.completeOnly` leave incomplete results available for a fresh attempt.
+- Reddit community URLs now resolve offline as `link` records. They keep their community identity and URL. The retired RSS feed no longer supplies posts.
 
 - A source whose later steps need a fetch mode the binary lacks now loads and degrades: only its first step and its unconditional steps gate it (`ELVFetchPlan.gatingModes`), so a binary without EluviumDOM keeps a source's http rung instead of losing the source.
 - A generic floor's dom step now runs (when a renderer is injected and its `when` admits the shared fetch's outcome), so a refused or title-less page can still render.

@@ -85,7 +85,7 @@ public enum ELVPackVerifier {
             ELVLog.debug(.remote, "Pack signature verified payloadBytes=\(envelope.payload.count)")
             return verified
         } catch {
-            ELVLog.log(failureLevel, .remote, "Pack signature verification failed payloadBytes=\(envelope.payload.count)", private: "keyId=\(envelope.keyId)", error: error)
+            ELVLog.diagnostic(failureLevel, .remote, "Pack signature verification failed payloadBytes=\(envelope.payload.count)", private: "keyId=\(envelope.keyId)", error: error)
             throw error
         }
     }

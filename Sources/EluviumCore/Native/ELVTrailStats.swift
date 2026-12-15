@@ -19,7 +19,15 @@ struct ELVTrailStats: Equatable {
     /// Best-effort extraction from a pasted share blurb ("Mist Trail ·
     /// Moderate · 3.0 mi · 2 h 30 m"). Embedded URLs are stripped first.
     static func parse(fromText text: String) -> Self? {
-        let cleaned = strippingURLs(text)
+        var cleaned = beforeRelatedTrails(strippingURLs(text))
+        // A name like "Hard Rock Trail on AllTrails" is not a difficulty.
+        // Only remove the title on the brand's own line. Stats may precede
+        // that line or sit between the title and the brand.
+        if let marker = cleaned.range(of: " on AllTrails", options: .caseInsensitive) {
+            let start = cleaned[..<marker.lowerBound].lastIndex(where: \.isNewline).map { cleaned.index(after: $0) } ?? cleaned.startIndex
+            let divider = cleaned[start ..< marker.lowerBound].firstIndex(where: { $0 == "·" || $0 == "•" })
+            cleaned.removeSubrange(start ..< (divider ?? marker.upperBound))
+        }
         let info = Self(
             distance: distance(in: cleaned),
             difficulty: difficulty(in: cleaned),
@@ -72,19 +80,35 @@ struct ELVTrailStats: Equatable {
     // static-pattern rule); the field parsers run several of them per call
     // site per record, and all are case-insensitive.
     // swiftlint:disable force_try
-    private static let lengthLineRegex = try! NSRegularExpression(pattern: "^[0-9]+(?:\\.[0-9]+)?\\s*(?:mi(?:les?)?|km|kilomet(?:er|re)s?)$", options: [.caseInsensitive])
+    private static let lengthLineRegex = try! NSRegularExpression(pattern: "^[0-9]+(?:[.,][0-9]+)?\\s*(?:mi(?:les?)?|km|kilomet(?:er|re)s?)$", options: [.caseInsensitive])
     private static let durationLineRegex = try! NSRegularExpression(pattern: "^[0-9][0-9.\\s:–-]*(?:h(?:rs?)?|hours?|m(?:ins?)?|minutes?)(?:\\s*[0-9]+\\s*m(?:ins?)?)?$", options: [.caseInsensitive])
-    private static let distanceRegex = try! NSRegularExpression(pattern: "([0-9]+(?:\\.[0-9]+)?)\\s*-?\\s*(km|kilomet(?:er|re)s?|mi(?:les?)?)\\b", options: [.caseInsensitive])
+    private static let distanceRegex = try! NSRegularExpression(pattern: #"(?<![0-9.,])([0-9]+(?:[.,][0-9]+)?)\s*(?:-\s*)?(km|kilomet(?:er|re)s?|mi(?:les?)?)\b"#, options: [.caseInsensitive])
     private static let templateDistanceRegex = try! NSRegularExpression(pattern: "([0-9]+(?:\\.[0-9]+)?)-(mile|km|kilomet(?:er|re))\\b", options: [.caseInsensitive])
     private static let difficultyPhraseRegex = try! NSRegularExpression(pattern: "considered an?\\s+(.+?)\\s+route", options: [.caseInsensitive])
     private static let difficultyWordRegex = try! NSRegularExpression(pattern: "\\b(easy|moderately challenging|moderate|hard|difficult|challenging)\\b", options: [.caseInsensitive])
     private static let durationPhraseRegex = try! NSRegularExpression(pattern: "average of\\s+(.+?)\\s+to complete", options: [.caseInsensitive])
+    // The score must start the title row, optionally after the difficulty.
+    // A review count rules out a length, duration or elevation in the same block.
+    private static let reviewScoreRegex = try! NSRegularExpression(
+        pattern: #"^[\s·•★]+(?:(?:easy|moderate|moderately challenging|hard|challenging|difficult)[\s·•★]+)?"#
+            + #"([0-5](?:[.,][0-9]{1,2})?)\s*★?\s*\(\s*[1-9][0-9]*(?:[.,\p{Zs}][0-9]{3})*(?:\s+reviews?)?\s*\)"#,
+        options: [.caseInsensitive]
+    )
+    private static let sharedScoreRegex = try! NSRegularExpression(
+        pattern: #"(?<![0-9.,])([0-5](?:[.,][0-9]{1,2})?)\s*(?:[★⭐]|\(\s*[1-9][0-9.,\p{Zs}]*\s+reviews?\s*\))"#,
+        options: [.caseInsensitive]
+    )
+    private static let sharedScaleRegex = try! NSRegularExpression(pattern: #"(?<![0-9.,])([0-5][.,][0-9]{1,2})\s*/\s*5(?![0-9/])"#)
+    private static let relatedTrailsRegex = try! NSRegularExpression(
+        pattern: #"^[ \t]*(?:(?:popular )?trails nearby|(?:nearby|related|similar) trails)\b"#,
+        options: [.caseInsensitive, .anchorsMatchLines]
+    )
     /// Bare duration shapes in fallback order: "2 h 30 m" / "1h"; "45 min";
     /// AllTrails' rendered header "Est. 15m" (the anchor keeps metric
     /// elevation like "22 m gain" out); and the label-value block's hour
     /// range "1.5–2hr" (the required hour unit keeps bare numbers out).
     private static let bareDurationRegexes: [NSRegularExpression] = [
-        "\\b([0-9]+\\s*h(?:\\s*[0-9]+\\s*m(?:in)?)?)\\b",
+        #"(?<![0-9.,–-])([0-9]+\s*h(?:rs?|ours?)?(?:\s*[0-9]+\s*m(?:ins?|inutes?)?)?)\b"#,
         "\\b([0-9]+\\s*min(?:utes)?)\\b",
         "\\bEst\\.?\\s*([0-9]+\\s*m)\\b",
         "\\b([0-9]+(?:\\.[0-9]+)?(?:\\s*[–-]\\s*[0-9]+(?:\\.[0-9]+)?)?\\s*h(?:rs?|ours?)?)\\b",
@@ -104,6 +128,11 @@ struct ELVTrailStats: Equatable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         func value(around label: String, matching regex: NSRegularExpression) -> String? {
+            // Rendered flex rows may put a value and its label on one line.
+            for line in lines where line.hasSuffix(" " + label) {
+                let value = String(line.dropLast(label.count)).trimmingCharacters(in: .whitespaces)
+                if regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil { return value }
+            }
             guard let index = lines.firstIndex(where: { $0.caseInsensitiveCompare(label) == .orderedSame }) else { return nil }
             let neighbors = [index > 0 ? lines[index - 1] : nil, index + 1 < lines.count ? lines[index + 1] : nil]
             return neighbors.compactMap(\.self).first {
@@ -168,20 +197,20 @@ struct ELVTrailStats: Equatable {
     /// Every page source of trail stats, most trusted first, each with its
     /// provenance tag: the rendered h1 header block, the rendered body
     /// ANCHORED at the page's own name, the body's template prose (line
-    /// scoped), then the og and plain description metas. Unanchored body
+    /// scoped), then the place's description and the og and plain metas. Unanchored body
     /// text never contributes: a related-trail card's "Hard · 8.2 mi" is a
     /// perfectly shaped cluster for someone else's trail. Anchors are tried
     /// in order (the first h1 is not always the trail title; og:title can
     /// name a different route than the page renders) and the first region
     /// that PARSES wins per source. Regions come from a dom step's
     /// `regions` (`@h1`, `@header`, `@body`); an http document has only the
-    /// metas.
-    static func pageSources(in document: ELVDocument) -> [(tag: String, stats: Self?)] {
+    /// metas and JSON-LD.
+    static func pageSources(in document: ELVDocument, node: ELVRawJSON?) -> [(tag: String, stats: Self?)] {
         let regions = document.cssResults
-        let nodeName = ELVJSONLDPlaceNode.best(in: document.jsonLDNodes).flatMap { ELVJSONLDPlaceNode.asString($0.raw["name"]) }
+        let nodeName = ELVJSONLDPlaceNode.asString(node?["name"])
         let anchors = [regions["@h1"], nodeName, document.metas["og:title"] ?? document.title].compactMap { $0.flatMap(nonEmpty) }
         func firstParse(_ candidates: [String]) -> Self? {
-            candidates.lazy.compactMap(parseFromPage).first
+            candidates.lazy.map(beforeRelatedTrails).compactMap(parseFromPage).first
         }
         let header = regions["@header"].flatMap(nonEmpty).map { text in anchors.compactMap { regionNear(name: $0, in: text) } + [text] } ?? []
         let body = regions["@body"].flatMap(nonEmpty)
@@ -189,10 +218,45 @@ struct ELVTrailStats: Equatable {
         return [
             ("header", firstParse(header)),
             ("body", firstParse(anchoredBody)),
-            ("prose", body.flatMap(parseTemplateLine(fromText:))),
+            ("prose", body.map(beforeRelatedTrails).flatMap(parseTemplateLine(fromText:))),
+            ("jsonld", ELVJSONLDPlaceNode.asString(node?["description"]).flatMap { parseTemplateLine(fromText: String($0.prefix(4096))) }),
             ("og", document.metas["og:description"].flatMap(nonEmpty).flatMap(parseFromPage)),
             ("meta", document.metas["description"].flatMap(nonEmpty).flatMap(parseFromPage)),
         ]
+    }
+
+    private static func beforeRelatedTrails(_ text: String) -> String {
+        guard let match = relatedTrailsRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return text }
+        return String(text[..<range.lowerBound])
+    }
+
+    /// Shares lack a heading anchor. Require a star, an explicit five-point
+    /// scale, or a review count, and stop before other trails.
+    static func sharedRating(in text: String) -> Double? {
+        let content = beforeRelatedTrails(strippingURLs(text))
+        guard let score = captures(sharedScoreRegex, in: content)?.first ?? captures(sharedScaleRegex, in: content)?.first,
+              let value = Double(score.replacingOccurrences(of: ",", with: ".")), value > 0, value <= 5 else { return nil }
+        return value
+    }
+
+    /// Read only the score directly following the rendered trail heading.
+    /// Related cards further down the same header can have their own scores.
+    static func renderedRating(in document: ELVDocument) -> Double? {
+        guard let heading = document.cssResults["@h1"].flatMap(nonEmpty) else { return nil }
+        for key in ["@header", "@body"] {
+            guard let text = document.cssResults[key], let range = text.range(of: heading) else { continue }
+            // The last breadcrumb and the heading can be consecutive copies.
+            var row = text[range.upperBound...]
+            if let next = row.prefix(heading.count + 12).range(of: heading), row[..<next.lowerBound].allSatisfy(\.isWhitespace) {
+                row = row[next.upperBound...]
+            }
+            guard let score = captures(reviewScoreRegex, in: String(row.prefix(120)))?.first,
+                  let value = Double(score.replacingOccurrences(of: ",", with: ".")), value > 0, value <= 5
+            else { continue }
+            return value
+        }
+        return nil
     }
 
     /// The slice of `text` from the first occurrence of `name` (case- and

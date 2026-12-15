@@ -33,6 +33,68 @@ struct ELVJSONLDPlaceNodeTests {
     }
 
     @Test
+    func `Names favor the app and destination languages across name and alternateName`() throws {
+        let node = try #require(nodes("""
+        {"@type":"Store", "name":[{"@value":"Boutique","@language":"fr"}, {"@value":"本店","@language":"ja-JP"}],
+         "alternateName":[{"@value":"Main Store","@language":"en-GB"}, {"@value":"总店","@language":"zh-CN"}],
+         "address":{"addressCountry":{"@type":"Country","name":"Japan"}}}
+        """).first)
+        let country = ELVJSONLDPlaceNode.countryCode(from: node)
+        #expect(country == "JP")
+        let english = ELVJSONLDPlaceNode.names(from: node, countryCode: country, language: "en")
+        #expect(english.name == "Main Store")
+        #expect(english.original == "本店")
+        let chinese = ELVJSONLDPlaceNode.names(from: node, countryCode: country, language: "zh-Hans")
+        #expect(chinese.name == "总店")
+        #expect(chinese.original == "本店")
+        let japanese = ELVJSONLDPlaceNode.names(from: node, countryCode: country, language: "ja")
+        #expect(japanese.name == "本店")
+        #expect(japanese.original == nil)
+    }
+
+    @Test
+    func `Language maps and untagged names never duplicate the primary spelling`() throws {
+        let names = try nodes("""
+        [
+          {"name":{"en":"City Museum","ja":"市立博物館"}},
+          {"name":"City Museum", "alternateName":["city   museum", "市立博物館"]},
+          {"name":"City Museum", "alternateName":"ＣＩＴＹ Museum"}
+        ]
+        """)
+        for node in names.prefix(2) {
+            let pair = ELVJSONLDPlaceNode.names(from: node, countryCode: "JP", language: "en")
+            #expect(pair.name == "City Museum")
+            #expect(pair.original == "市立博物館")
+        }
+        let same = try #require(names.last)
+        #expect(ELVJSONLDPlaceNode.names(from: same, countryCode: "JP", language: "en").original == nil)
+    }
+
+    @Test
+    func `Shopping photos use safe URLs from the selected node and never a product variant`() throws {
+        ELVNativeOps.registerBuiltins()
+        let op = try #require(ELVNativeOps.lookup("jsonld.bestPlaceNode"))
+        let document = try ELVDocument(jsonLDNodes: nodes("""
+        [
+          {"@type":"ProductGroup","name":"Shirt","alternateName":"Blue","image":"https://example.org/logo.png"},
+          {"@type":"ShoppingCenter","name":"Main Street","address":{"addressCountry":"US"},
+           "image":["data:text/plain,ignored",{"@type":"ImageObject","url":"http://example.org/store.jpg"}]}
+        ]
+        """))
+        let outputs = try #require(op([:], ELVExtractionContext(document: document)))
+        #expect(outputs["category"] == .text("shopping"))
+        #expect(outputs["name"] == .text("Main Street"))
+        #expect(outputs["placeCountryCode"] == .text("US"))
+        let photo = try #require(URL(string: "https://example.org/store.jpg"))
+        #expect(outputs["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+        let product = try #require(document.jsonLDNodes.first)
+        let commerce = try #require(op([:], ELVExtractionContext(document: ELVDocument(jsonLDNodes: [product]))))
+        #expect(commerce["name"] == .text("Shirt"))
+        #expect(commerce["image"] == nil)
+        #expect(commerce["originalPlaceName"] == nil)
+    }
+
+    @Test
     func `The op normalizes address, price, rating, stars, and duration defensively`() throws {
         ELVNativeOps.registerBuiltins()
         let json = """

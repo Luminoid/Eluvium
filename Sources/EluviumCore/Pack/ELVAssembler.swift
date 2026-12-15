@@ -18,7 +18,18 @@ public enum ELVAssembler {
     /// final context).
     public static func assemble(source: ELVSource, context: ELVExtractionContext, preExtracted: ELVExtractor.FieldResult? = nil, extraCollections: [String: [ELVRecord]] = [:]) -> ELVRecord {
         var result = preExtracted ?? ELVExtractor.extract(fields: source.fields, context: context)
+        if result.values["address"] == nil, let address = result.values["pageAddress"] {
+            result.values["address"] = address
+            result.provenance["address"] = result.provenance["pageAddress"]
+        }
+        if result.values["geo"] == nil, case let .geo(latitude, longitude)? = result.values["pageGeo"] {
+            result.values["geo"] = .geo(latitude: latitude, longitude: longitude)
+            result.provenance["geo"] = result.provenance["pageGeo"]
+        }
         applyLabel(source: source, paste: context.paste, to: &result)
+        if result.values["sharedName"] != nil || result.values["originalPlaceName"] != nil {
+            ELVPlaceNames.reconcile(&result, brand: source.title)
+        }
         var context = context
         context.fields = result.values
 
@@ -251,6 +262,19 @@ public enum ELVAssembler {
         guard let idValue = fields.removeValue(forKey: "externalId") else { return nil }
         provenance.removeValue(forKey: "externalId")
         return ELVSelectorEngine.stringForm(of: idValue)?.singleString
+    }
+
+    /// Only URL-derived strong IDs can establish that a redirected detail
+    /// page still describes the original item before extracting its fields.
+    package static func pageIdentities(source: ELVSource, url: URL, strongNamespaces: Set<String>) -> Set<ELVIdentity> {
+        let specs = source.identities.filter { spec in
+            guard ELVIdentityNamespaces.isStrong(spec.namespace, extra: strongNamespaces) else { return false }
+            switch spec.from {
+            case .urlRegex, .urlQuery: return true
+            default: return false
+            }
+        }
+        return Set(makeIdentities(specs: specs, context: ELVExtractionContext(url: url)))
     }
 
     /// Evaluates identity specs against `context`: trimmed, empty-dropped,

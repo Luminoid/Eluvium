@@ -1,7 +1,7 @@
 /// The record-media chunks of the starter pack: the media roster (X, IMDb,
 /// Spotify, Apple Music/Podcasts, 小宇宙, YouTube, Douban, Goodreads, IGDB,
-/// IGN, Threads, Fragrantica), the 2026-08-29 feed-backed trio (Reddit via
-/// its `.rss` URL template, YouTube channels via the id-template +
+/// IGN, Threads, Fragrantica), Reddit community links, and the feed-backed
+/// sources (YouTube channels via the id-template +
 /// handle-page feed autodiscovery, Mastodon flagship instances via
 /// profile-page autodiscovery; Telegram was surveyed and skipped — no feed,
 /// no autodiscovery, only the t.me/s preview scrape), Xiaohongshu, and the
@@ -47,8 +47,8 @@
 /// page URL like every other image ladder (IMDb serves absolute URLs
 /// today; the pipe is the same defensive shape the rest of the pack uses);
 /// fragrantica.perfume maps a `summary` (og:description, then
-/// description); the feed-backed trio (reddit.subreddit, youtube.channel,
-/// mastodon.profile) maps the envelope's `nextPage` pointer exactly as
+/// description); the feed sources (youtube.channel, mastodon.profile)
+/// map the envelope's `nextPage` pointer exactly as
 /// generic.feed does (continuation stays host-driven); Xiaoyuzhou's
 /// episodes collection carries the `episode` kind (the parent already says
 /// podcast, so `podcastEpisode` repeated it, and no other kind token is
@@ -76,8 +76,8 @@
 /// declare `spotify` / `applemusic.song`, Apple Podcasts declares the
 /// built-in `itunes.podcast`, youtube.video reads its identity from
 /// `externalId` (so youtu.be and /shorts/ links carry one, not only
-/// `?v=`), Douban movie shapes add the built-in `douban.film`, and the feed
-/// trio keys on the channel id, the lowercased subreddit, and
+/// `?v=`), Douban movie shapes add the built-in `douban.film`, and the
+/// channel and community sources key on the channel id, the lowercased subreddit, and
 /// `handle@instance`. YouTube channel items strip the feed's `yt:video:`
 /// prefix and declare `youtube.video`, so an item and the pasted video are
 /// one entity. Xiaoyuzhou authors no kind: the path segment rides a
@@ -97,6 +97,10 @@
 /// step extracted, so the record stays titled and keyed while `items` is
 /// honestly unmet. Where the feed produces, its title and id win by the
 /// fill-empty merge.
+///
+/// Reddit retired RSS on 2026-11-13. A community URL now resolves offline
+/// as a link with the same identity. Feed suffixes and multi-community
+/// paths must not become single-community identities.
 let starterMediaJSON = """
     {
       "id": "x.post",
@@ -531,39 +535,21 @@ let starterMediaJSON = """
     {
       "id": "reddit.subreddit",
       "title": "Reddit",
-      "kind": "feed",
+      "kind": "link",
       "match": { "host": ["reddit.com"], "path": "/r/:name", "priority": 100 },
-      "fetch": { "mode": "feed", "url": "https://www.reddit.com/r/{param.name}/.rss", "ua": "desktopSafari" },
+      "fetch": { "mode": "none" },
       "fields": [
-        { "name": "externalId", "candidates": [{ "from": { "urlParam": "name" }, "pipe": ["lower"] }] },
-        { "name": "title", "candidates": [{ "from": { "json": "$.title" } }] },
-        { "name": "summary", "candidates": [{ "from": { "json": "$.description" } }] },
-        { "name": "link", "candidates": [{ "from": { "json": "$.link" }, "as": "url" }] },
-        { "name": "image", "candidates": [{ "from": { "json": "$.image" }, "pipe": [{ "stripSuffix": "/" }], "as": "image" }] },
-        { "name": "nextPage", "candidates": [{ "from": { "json": "$.nextURL" }, "as": "url" }] }
+        { "name": "title", "candidates": [{ "from": { "urlRegex": "^https?://[^/?#]+/([rR]/[A-Za-z0-9_]+)/?(?:[?#]|$)" } }] },
+        { "name": "externalId", "candidates": [{ "from": { "field": "title" }, "pipe": ["lower", { "stripPrefix": "r/" }] }] },
+        { "name": "link", "candidates": [{ "from": { "field": "title" }, "pipe": [{ "regexReplace": ["^(.+)$", "https://www.reddit.com/$1/"] }], "as": "url" }] }
       ],
-      "collections": [
-        {
-          "name": "items",
-          "from": { "json": "$.items[*]" },
-          "kind": "post",
-          "item": [
-            { "name": "externalId", "candidates": [{ "from": { "json": "$.externalId" } }] },
-            { "name": "title", "candidates": [{ "from": { "json": "$.title" } }] },
-            { "name": "summary", "candidates": [{ "from": { "json": "$.summary" } }] },
-            { "name": "content", "candidates": [{ "from": { "json": "$.contentHTML" }, "pipe": ["rewriteLazyImages"] }] },
-            { "name": "link", "candidates": [{ "from": { "json": "$.link" }, "as": "url" }] },
-            { "name": "published", "candidates": [{ "from": { "json": "$.published" }, "as": "date" }] },
-            { "name": "image", "candidates": [{ "from": { "json": "$.image" }, "as": "image" }] }
-          ]
-        }
-      ],
+      "label": ["title"],
       "identities": [{ "ns": "reddit.subreddit", "from": { "field": "externalId" } }],
       "examples": [
-        { "input": "https://www.reddit.com/r/iOSProgramming/", "expect": { "kind": "feed", "nonEmpty": ["title"], "nonEmptyCollections": ["items"] } },
-        { "input": "https://www.reddit.com/r/programming/", "expect": { "kind": "feed", "nonEmpty": ["title"] } },
-        { "input": "https://www.reddit.com/r/apple/", "expect": { "kind": "feed", "nonEmpty": ["title"] } },
-        { "input": "https://www.reddit.com/r/podcasts/", "expect": { "kind": "feed", "nonEmpty": ["title"] } }
+        { "input": "https://www.reddit.com/r/iOSProgramming/", "expect": { "kind": "link", "nonEmpty": ["title", "externalId", "link"] } },
+        { "input": "https://www.reddit.com/r/programming/", "expect": { "kind": "link", "nonEmpty": ["title", "externalId", "link"] } },
+        { "input": "https://www.reddit.com/r/apple/", "expect": { "kind": "link", "nonEmpty": ["title", "externalId", "link"] } },
+        { "input": "https://www.reddit.com/r/podcasts/", "expect": { "kind": "link", "nonEmpty": ["title", "externalId", "link"] } }
       ]
     },
     {

@@ -70,6 +70,34 @@ struct ELVWebViewRendererTests {
     }
 
     @Test
+    func `Map regions select the place card and skip nearby listings`() async throws {
+        let html = """
+        <html><body>
+          <div role="main"><div role="feed">
+            <h1>Nearby</h1><button data-item-id="address">Another address</button>
+            <button jsaction="pane.heroHeaderImage.click"><img src="data:,another"></button>
+          </div></div>
+          <div role="main">
+            <h1>Tokyo Tower</h1><button data-item-id="address">4 Chome, Tokyo</button>
+            <img src="data:,avatar"><button jsaction="pane.heroHeaderImage.click"><img src="data:,tower"></button>
+          </div>
+        </body></html>
+        """
+        let renderer = ELVWebViewRenderer(watchdogSeconds: 10)
+        let source = ELVSource(id: "map", kind: "place", fetch: ELVFetchPlan(mode: "dom", regions: ["mapHeading", "mapAddress", "mapPhoto"]))
+        let request = try ELVDOMRequest(
+            url: #require(dataURL(html)),
+            userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+            settle: ELVSettlePolicy(signals: ["[role=main] [data-item-id=address]"], pollSeconds: 0.2, maxPolls: 15),
+            css: source.cssQueries(for: #require(source.fetch?.resolvedSteps.first))
+        )
+        let result = try await renderer.render(request)
+        #expect(result.cssResults["@mapHeading"] == "Tokyo Tower")
+        #expect(result.cssResults["@mapAddress"] == "4 Chome, Tokyo")
+        #expect(result.cssResults["@mapPhoto"] == "data:,tower")
+    }
+
+    @Test
     func `An idle renderer releases its pooled webview`() async throws {
         let renderer = ELVWebViewRenderer(watchdogSeconds: 10, idleTeardownSeconds: 1)
         let request = try ELVDOMRequest(

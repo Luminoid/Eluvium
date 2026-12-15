@@ -24,6 +24,16 @@ struct ELVPastedInputTests {
     }
 
     @Test
+    func `Markdown targets use the title field's strict URL policy`() throws {
+        #expect(ELVPastedInput.parse("[Dinner](tonight)") == nil)
+        #expect(ELVPastedInput.parse("Dinner [link](unknown://example.com)") == nil)
+        #expect(ELVPastedInput.parse("[Dinner](Dinner.at)") == nil)
+        let parsed = try #require(ELVPastedInput.parse("[Dinner](tabelog.com/tokyo/)"))
+        #expect(parsed.urlText == "https://tabelog.com/tokyo/")
+        #expect(parsed.leadingText == "Dinner")
+    }
+
+    @Test
     func `a paste glued to typed text keeps no junk scheme`() {
         #expect(ELVPastedInput.parse("Dinhttps://www.google.com/maps/place/X") == nil)
         #expect(ELVPastedInput.parse("javascript://alert(1)") == nil)
@@ -96,6 +106,19 @@ struct ELVPastedInputTests {
         #expect(ELVShareLabel.suffixed(leading: "Check this out", brand: "AllTrails", separators: separators) == nil)
         #expect(ELVShareLabel.suffixed(leading: " on AllTrails", brand: "AllTrails", separators: separators) == nil)
         #expect(ELVShareLabel.suffixed(leading: "X on AllTrails", brand: "", separators: separators) == nil)
+    }
+
+    @Test
+    func `travel shares keep deliberately named listings and reject generic invitations`() {
+        let separators = ELVPastePolicy.standard.labelSeparators
+        for brand in ["Agoda", "Hotels.com", "Vrbo", "Yelp", "Expedia", "Klook", "AllTrails"] {
+            #expect(ELVShareLabel.suffixed(leading: "Check out Café Azul on \(brand)!", brand: brand, separators: separators) == "Café Azul")
+            #expect(ELVShareLabel.suffixed(leading: "Check out this property on \(brand)!", brand: brand, separators: separators) == nil)
+            #expect(ELVShareLabel.suffixed(leading: "Check out Café Azul", brand: brand, separators: separators) == nil)
+        }
+        #expect(ELVShareLabel.suffixed(leading: "Foothills on AllTrails · 2.5 mi · Easy", brand: "AllTrails", separators: separators) == "Foothills")
+        #expect(ELVShareLabel.suffixed(leading: "Foothills · 2.5 mi · Easy on AllTrails", brand: "AllTrails", separators: separators) == "Foothills")
+        #expect(ELVShareLabel.suffixed(leading: "Foothills on AllTrails\nRated by friends", brand: "AllTrails", separators: separators) == nil)
     }
 
     @Test

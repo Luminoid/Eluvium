@@ -46,6 +46,75 @@ struct ELVStarterPackTests {
     }
 
     @Test
+    func `Every starter and opt-in example routes to its declared source or Maps variant`() throws {
+        // Exercise the whole declared surface, even when this binary has no
+        // platform search or redirector. Generic examples should fall through.
+        let capabilities = ELVCapabilities(fetchModes: ["http", "json", "archive", "feed", "dom"], binaryVersion: "0.1")
+        let starter = try ELVStarterPack.load(capabilities: capabilities)
+        let commerce = try ELVOptInPacks.commerce(capabilities: capabilities)
+        let sources = starter.pack.sources + commerce.pack.sources
+        let registry = ELVSourceRegistry(sources: sources.compactMap { source in
+            source.match.map { ELVMatchableSource(id: source.id, match: $0) }
+        })
+        for source in sources {
+            for example in source.examples {
+                let input = try #require(ELVPastedInput.parse(example.input, policy: starter.pastePolicy), "\(source.id)")
+                let matched = registry.recognize(input.url)?.sourceId
+                if source.match == nil {
+                    #expect(matched == nil, "\(source.id) \(example.input)")
+                } else {
+                    let expected = source.id == "gmaps.place" || source.id == "applemaps.place" ? source.id + ".mapkit" : source.id
+                    #expect(matched == expected, "\(source.id) \(example.input)")
+                }
+            }
+        }
+    }
+
+    @Test
+    func `Restaurant listings retain both names and the winning place's own photo`() throws {
+        let source = try #require(loaded().source(withId: "tabelog.restaurant"))
+        let url = try #require(URL(string: "https://tabelog.com/en/tokyo/A1301/A130101/13002251/"))
+        let html = """
+        <meta property="og:image" content="https://example.org/site-card.jpg">
+        <script type="application/ld+json">
+        {"@type":"Restaurant","name":[{"@value":"桜屋","@language":"ja"},{"@value":"Sakura House","@language":"en"}],
+         "address":{"streetAddress":"1 Chome","addressCountry":"JP"},"image":[{"contentUrl":"/photos/dining-room.jpg"}]}
+        </script>
+        """
+        let context = ELVExtractionContext(url: url, document: ELVDocument(html: html))
+        let record = ELVRequestLocalization.$requestedLanguage.withValue("en") {
+            ELVAssembler.assemble(source: source, context: context)
+        }
+        #expect(record.fields["label"] == .text("Sakura House"))
+        #expect(record.fields["originalPlaceName"] == .text("桜屋"))
+        #expect(record.fields["placeCountryCode"] == .text("JP"))
+        #expect(record.fields["address"] == .text("1 Chome, JP"))
+        let photo = try #require(URL(string: "https://tabelog.com/photos/dining-room.jpg"))
+        #expect(record.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+    }
+
+    @Test
+    func `A localized trail name outranks the untranslated page title`() throws {
+        let pack = try loaded()
+        let url = try #require(URL(string: "https://www.alltrails.com/trail/japan/tokyo/mount-takao"))
+        let match = try #require(pack.registry.recognize(url))
+        let source = try #require(pack.source(withId: match.sourceId))
+        let html = """
+        <meta property="og:title" content="高尾山 | AllTrails">
+        <script type="application/ld+json">
+        {"@type":"TouristAttraction","name":[{"@value":"高尾山","@language":"ja"},{"@value":"Mount Takao","@language":"en"}],
+         "address":{"addressCountry":"JP"}}
+        </script>
+        """
+        let context = ELVExtractionContext(url: url, params: match.params, document: ELVDocument(html: html))
+        let record = ELVRequestLocalization.$requestedLanguage.withValue("en") {
+            ELVAssembler.assemble(source: source, context: context)
+        }
+        #expect(record.fields["label"] == .text("Mount Takao"))
+        #expect(record.fields["originalPlaceName"] == .text("高尾山"))
+    }
+
+    @Test
     func `Every fetched example pins evidence a dead fetch cannot fake`() throws {
         // A login wall or 404 shell is a real page: a kind-only pin, or a pin
         // on a field a `const` candidate fills, passes it vacuously. Every
@@ -260,6 +329,54 @@ struct ELVStarterPackTests {
         // seeds the locality when no page prose names a nearer one.
         #expect(record.fields["label"] == .text("Hidden Falls Trail"))
         #expect(record.fields["locality"] == .text("Wyoming, US"))
+    }
+
+    @Test
+    func `The AllTrails example distinguishes metadata alone from a rendered trail`() throws {
+        let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "json", "archive", "feed", "dom"], binaryVersion: "0.1"))
+        let source = try #require(pack.source(withId: "alltrails.trail"))
+        let example = try #require(source.examples.first { $0.input.contains("la-jolla-beach-trail") })
+        let url = try #require(URL(string: example.input))
+        let params = try #require(pack.registry.recognize(url)?.params)
+        let step = try #require(source.fetch?.resolvedSteps.last)
+        #expect(step.when?.fires(status: 403, extractedFields: [:]) == true)
+        #expect(step.settle?.signals == ["h1:not(:empty)"])
+
+        var document = ELVDocument(metas: [
+            "og:title": "La Jolla Beach Trail | AllTrails",
+            "og:description": "Head out for an easy, family-friendly walk along the bluffs.",
+        ])
+        func resolve(_ page: ELVDocument) -> ELVRecord {
+            ELVAssembler.assemble(source: source, context: ELVExtractionContext(url: url, params: params, document: page))
+        }
+        let partial = resolve(document)
+        #expect(partial.fields["title"] == .text("La Jolla Beach Trail"))
+        #expect(partial.fields["difficulty"] == nil)
+        #expect(example.unmetExpectations(for: partial).count == 4)
+
+        document.cssResults["@h1"] = "La Jolla Beach Trail"
+        document.cssResults["@body"] = "La Jolla Beach Trail\nEasy · 4.5 (317)\nLength 1.2 mi · Est. 25 min"
+        let rendered = resolve(document)
+        #expect(rendered.fields["rating"] == .rating(value: 4.5, scale: 0 ... 5))
+        #expect(example.unmetExpectations(for: rendered).isEmpty)
+    }
+
+    @Test
+    func `The AllTrails place description fills missing stats and its aggregate rating outranks the rounded header`() throws {
+        let source = try #require(loaded().source(withId: "alltrails.trail"))
+        var document = ELVDocument(html: """
+        <script type="application/ld+json">{"@type":"LocalBusiness","name":"Hidden Falls Trail",
+          "description":"Explore this 1.1-mile trail. Generally considered an easy route, it takes an average of 32 min to complete.",
+          "aggregateRating":{"ratingValue":4.74,"reviewCount":28}}</script>
+        """)
+        document.cssResults["@h1"] = "Hidden Falls Trail"
+        document.cssResults["@header"] = "Hidden Falls Trail\n4.7 (28 reviews)"
+        let record = ELVAssembler.assemble(source: source, context: ELVExtractionContext(document: document))
+        #expect(record.fields["distance"] == .text("1.1 mi"))
+        #expect(record.fields["difficulty"] == .text("Easy"))
+        #expect(record.fields["duration"] == .text("32 min"))
+        #expect(record.fields["trailStatSources"] == .text("jsonld"))
+        #expect(record.fields["rating"] == .rating(value: 4.74, scale: 0 ... 5))
     }
 
     @Test

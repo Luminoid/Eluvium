@@ -1,3 +1,4 @@
+import CoreLocation
 import EluviumCatalog
 import EluviumCore
 import EluviumDOM
@@ -5,6 +6,7 @@ import EluviumNet
 import EluviumPlaces
 import Foundation
 import LumiKitCore
+import MapKit
 
 /// The app's single entry point to the framework: it loads the bundled
 /// starter pack once and runs inputs through the pipeline. Everything else
@@ -62,6 +64,7 @@ final class ExampleStore {
     private var filePipeline: ELVPipeline?
     private var renderer: ELVWebViewRenderer?
     private var loadTask: Task<Void, Never>?
+    var isReady: Bool { loadTask == nil }
 
     // MARK: - Init
 
@@ -73,15 +76,15 @@ final class ExampleStore {
         // applemaps.place.mapkit run on a live Maps resolve; registering
         // both keeps every starter source active. A binary that never
         // resolves places would call registerAnchorLadder() alone and let
-        // the gate skip those sources. No geocoder is injected: a host
-        // passes one through its own rate pacer, and without it a pinless
-        // Maps link's street-address anchor is simply skipped.
+        // the gate skip those sources. The geocoder can validate a street
+        // address or recover the locality and country at a shared pin.
         ELVNetOps.register()
-        ELVPlacesOps.register()
+        ELVPlacesOps.register(geocoder: ExampleGeocoder())
         enumerator = ELVEnumerator(fetcher: fetcher)
         loadedPack = LoadedPackFallback.empty
         filePack = LoadedPackFallback.empty
         loadTask = Task { [capabilities = Self.capabilities] in
+            defer { loadTask = nil }
             // Detached so the decode + validate never touch the main thread
             // (a plain Task here would inherit the MainActor).
             let packs = await Task.detached(priority: .userInitiated) { () -> (starter: ELVLoadedPack?, file: ELVLoadedPack?) in
@@ -94,7 +97,7 @@ final class ExampleStore {
                     // A build-time bug must not be a silent one: without
                     // this line the app runs forever on the empty fallback
                     // with nothing in the log to say why.
-                    LMKLogger.error("Starter pack failed to load; running on the empty fallback", error: error, category: .error)
+                    ParseLog.error("Starter pack failed to load; running on the empty fallback", error: error)
                     starter = nil
                 }
                 return (starter, Self.loadBundledFilePack(capabilities: capabilities))
@@ -140,8 +143,8 @@ final class ExampleStore {
     }
 
     /// Runs one URL through the pipeline (an example, a record's link).
-    func resolve(url: URL, example: ELVExample? = nil, progress: @escaping @Sendable (ELVPipelineStage) -> Void) async -> ELVPipelineResult {
-        await resolve(input: ELVPastedInput(url: url), example: example, progress: progress)
+    func resolve(url: URL, example: ELVExample? = nil, progress: @escaping ELVPipeline.ProgressHandler, onUpdate: ELVPipeline.UpdateHandler? = nil) async -> ELVPipelineRun {
+        await resolve(input: ELVPastedInput(url: url), example: example, progress: progress, onUpdate: onUpdate)
     }
 
     /// Runs one paste through the pipeline: the link and any share text
@@ -149,31 +152,31 @@ final class ExampleStore {
     /// logs the run's outcome from its trace; corpus runs pass their
     /// `example` so the app adds the expectation verdict, the one thing
     /// only it knows.
-    func resolve(input: ELVPastedInput, example: ELVExample? = nil, progress: @escaping @Sendable (ELVPipelineStage) -> Void) async -> ELVPipelineResult {
+    func resolve(input: ELVPastedInput, example: ELVExample? = nil, progress: @escaping ELVPipeline.ProgressHandler, onUpdate: ELVPipeline.UpdateHandler? = nil) async -> ELVPipelineRun {
         await ready()
-        var result: ELVPipelineResult
+        var run: ELVPipelineRun
         if usesFilePack(for: input.url) {
-            result = await activeFilePipeline().run(input: input, progress: progress).result
+            run = await activeFilePipeline().run(input: input, progress: progress, onUpdate: onUpdate)
         } else {
-            result = await activePipeline().run(input: input, progress: progress).result
+            run = await activePipeline().run(input: input, progress: progress, onUpdate: onUpdate)
             // The residual seam for a starter pack without generic floors:
             // a truly unrecognized input still tries the file pack.
-            if case .unrecognized = result {
-                result = await activeFilePipeline().run(input: input, progress: progress).result
+            if case .unrecognized = run.result, !Task.isCancelled {
+                run = await activeFilePipeline().run(input: input, progress: progress, onUpdate: onUpdate)
             }
         }
         if let example {
-            ParseLog.log(example: example, result: result, url: input.url)
+            ParseLog.log(example: example, run: run, url: input.url)
         }
-        return result
+        return run
     }
 
     /// Runs a seeded list source (browse): recognition is skipped, the
     /// pack-authored seed is the input. The framework logs the outcome,
     /// including an invalid seed's `.failed(.invalidURL)`.
-    func resolveSeed(sourceId: String) async -> ELVPipelineResult {
+    func resolveSeed(sourceId: String) async -> ELVPipelineRun {
         await ready()
-        return await activePipeline().runSeed(sourceId: sourceId).result
+        return await activePipeline().runSeed(sourceId: sourceId)
     }
 
     /// Walks a catalog source from `resumeFrom` through the shared
@@ -235,9 +238,69 @@ final class ExampleStore {
             let data = try Data(contentsOf: url)
             return try ELVPackLoader.load(embedded: data, capabilities: capabilities)
         } catch {
-            LMKLogger.error("Bundled file pack failed to load", error: error, category: .error)
+            ParseLog.error("Bundled file pack failed to load", error: error)
             return nil
         }
+    }
+}
+
+/// Only the address or coordinate from a link is geocoded. Skip overlapping
+/// lookups when the example browser is running a batch.
+@MainActor
+private final class ExampleGeocoder: ELVGeocoding {
+    private var busy = false
+    private var nextRequest = ContinuousClock.now
+
+    func forwardGeocode(_ address: String) async throws -> ELVGeocodedAddress? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        try await waitForSlot()
+        if #available(iOS 26.0, *) {
+            guard let request = MKGeocodingRequest(addressString: address) else { return nil }
+            return try await request.mapItems.first.flatMap(Self.address)
+        }
+        return try await CLGeocoder().geocodeAddressString(address).first.flatMap(Self.address)
+    }
+
+    func reverseGeocode(latitude: Double, longitude: Double) async throws -> ELVGeocodedAddress? {
+        guard !busy else { return nil }
+        busy = true
+        defer { busy = false }
+        try await waitForSlot()
+        let location = CLLocation(latitude: latitude, longitude: longitude)
+        if #available(iOS 26.0, *) {
+            guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
+            return try await request.mapItems.first.flatMap(Self.address)
+        }
+        return try await CLGeocoder().reverseGeocodeLocation(location).first.flatMap(Self.address)
+    }
+
+    private func waitForSlot() async throws {
+        try await Task.sleep(until: nextRequest, clock: .continuous)
+        nextRequest = .now.advanced(by: .seconds(1))
+    }
+
+    @available(iOS 26.0, *)
+    private static func address(_ item: MKMapItem) -> ELVGeocodedAddress? {
+        let coordinate = item.location.coordinate
+        let parts = item.addressRepresentations
+        return ELVGeocodedAddress(
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            isoCountryCode: parts?.region?.identifier, country: parts?.regionName,
+            echoFields: [item.name, item.address?.fullAddress, parts?.cityName, parts?.regionName],
+            localitySubtitle: parts?.cityWithContext ?? parts?.cityName
+        )
+    }
+
+    private static func address(_ place: CLPlacemark) -> ELVGeocodedAddress? {
+        guard let coordinate = place.location?.coordinate else { return nil }
+        return ELVGeocodedAddress(
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            isoCountryCode: place.isoCountryCode, country: place.country,
+            echoFields: [place.name, place.thoroughfare, place.locality, place.administrativeArea, place.country],
+            localitySubtitle: place.locality ?? place.subAdministrativeArea
+        )
     }
 }
 

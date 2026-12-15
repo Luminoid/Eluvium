@@ -67,7 +67,12 @@ struct ELVPipelinePasteTests {
     func `the share name and blurb stats survive a redirect chase`() async throws {
         let (pipeline, _) = try pipeline(html: "<html><head></head><body>No metas here</body></html>")
         let input = try #require(ELVPastedInput.parse("Moderate · 5.1 mi\nHidden Falls on AllTrails https://yelp.to/to-alltrails"))
-        let run = await pipeline.run(input: input)
+        let updates = Mutex<[ELVRecord]>([])
+        let run = await pipeline.run(input: input, onUpdate: { record in updates.withLock { $0.append(record) } })
+        let expanded = try #require(updates.withLock { $0.first })
+        #expect(expanded.sourceId == "test.trail")
+        #expect(expanded.fields["label"] == .text("Hidden Falls"))
+        #expect(expanded.fields["distance"] == .text("5.1 mi"))
         let record = try #require(run.record)
         #expect(record.sourceId == "test.trail")
         #expect(record.fields["label"] == .text("Hidden Falls"))

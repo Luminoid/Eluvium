@@ -19,6 +19,7 @@ public final class ELVRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecke
 
     private let maxHops: Int
     private var hops = 0
+    private var destinations: Set<URL> = []
     public private(set) var refusalReason: String?
 
     public init(maxHops: Int = ELVRedirectGuard.defaultMaxHops) {
@@ -26,7 +27,7 @@ public final class ELVRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecke
     }
 
     public func urlSession(
-        _: URLSession,
+        _ session: URLSession,
         task _: URLSessionTask,
         willPerformHTTPRedirection _: HTTPURLResponse,
         newRequest request: URLRequest,
@@ -40,6 +41,15 @@ public final class ELVRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecke
         }
         if let url = request.url, let reason = ELVEgressPolicy.violation(url) {
             refusalReason = reason
+            completionHandler(nil)
+            return
+        }
+        // A cookie-free GET cannot make progress by revisiting the same
+        // redirect target. Return promptly so the caller can keep its
+        // offline fields and use the next permitted transport.
+        if request.httpMethod == "GET", !session.configuration.httpShouldSetCookies,
+           let url = request.url, !destinations.insert(url).inserted {
+            refusalReason = "redirect loop"
             completionHandler(nil)
             return
         }

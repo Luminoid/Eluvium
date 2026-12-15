@@ -12,6 +12,39 @@ import WebKit
 @MainActor
 struct RecordBrowsingTests {
     @Test
+    func `Catalog list loading stays above the scrolling rows and stops when leaving`() async throws {
+        let screen = CatalogsViewController()
+        screen.loadViewIfNeeded()
+        await screen.loadTask?.value
+        screen.beginAppearanceTransition(true, animated: false)
+        screen.endAppearanceTransition()
+        let page = try #require(screen.viewIfLoaded)
+        let stack = try #require(page.subviews.compactMap { $0 as? UIStackView }.first)
+        let table = try #require(stack.arrangedSubviews.compactMap { $0 as? UITableView }.first)
+        let loading = try #require(stack.arrangedSubviews.compactMap { $0 as? LMKLoadingStateView }.first)
+        try #require(screen.tableView(table, numberOfRowsInSection: 1) >= 2)
+        #expect(!loading.isLoading)
+
+        // Replace and cancel on the main actor before either task can fetch.
+        screen.tableView(table, didSelectRowAt: IndexPath(row: 0, section: 1))
+        #expect(loading.isLoading)
+        #expect(!loading.isHidden)
+        #expect(loading.isAccessibilityElement)
+        #expect(loading.accessibilityLabel?.isEmpty == false)
+        page.layoutIfNeeded()
+        #expect(loading.frame.height > 0)
+        #expect(loading.frame.maxY <= table.frame.minY)
+        let firstMessage = loading.message
+        screen.tableView(table, didSelectRowAt: IndexPath(row: 1, section: 1))
+        #expect(loading.activityIndicator.isAnimating)
+        #expect(loading.message != firstMessage)
+        screen.beginAppearanceTransition(false, animated: false)
+        screen.endAppearanceTransition()
+        #expect(loading.isHidden)
+        #expect(!loading.activityIndicator.isAnimating)
+    }
+
+    @Test
     func `The record window reveals in pages and extends for fetched next pages`() {
         var window = RecordWindow(total: 45, pageSize: 20)
         let items = Array(1 ... 45)

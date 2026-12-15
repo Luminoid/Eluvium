@@ -84,6 +84,10 @@ final class CatalogsViewController: UIViewController {
 
     private lazy var loadingView = LMKLoadingStateView()
 
+    /// Keep list progress above the scrolling table so another list can
+    /// still be selected even when the table header is offscreen.
+    private lazy var seedLoadingView = LMKLoadingStateView(style: .init(messageColor: LMKColor.textPrimary, spacing: LMKSpacing.small))
+
     private lazy var emptyStateView: LMKEmptyStateView = {
         let view = LMKEmptyStateView()
         view.configure(LMKEmptyStateView.Content(message: "No pages loaded yet. Run one page to start the catalog walk.", icon: .system("square.stack.3d.up")))
@@ -141,6 +145,16 @@ final class CatalogsViewController: UIViewController {
         tableView.setFittedHeaderView(tableHeader)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // ResolveFlow stops the view before pushing a result. A cancelled
+        // resolve skips completion, so leaving mid-fetch cleans up here.
+        guard seedLoadingView.isLoading else { return }
+        seedTask?.cancel()
+        seedTask = nil
+        seedLoadingView.stopLoading()
+    }
+
     deinit {
         walkTask?.cancel()
         loadTask?.cancel()
@@ -152,8 +166,11 @@ final class CatalogsViewController: UIViewController {
     private func setupLayout() {
         view.addSubview(navigationBar)
         navigationBar.install(in: view)
-        view.addSubview(tableView)
-        tableView.snp.makeConstraints { make in
+        let stack = UIStackView(arrangedSubviews: [seedLoadingView, tableView])
+        stack.axis = .vertical
+        stack.spacing = LMKSpacing.medium
+        view.addSubview(stack)
+        stack.snp.makeConstraints { make in
             make.top.equalTo(navigationBar.snp.bottom)
             make.leading.trailing.bottom.equalToSuperview()
         }
@@ -269,9 +286,7 @@ final class CatalogsViewController: UIViewController {
         // must not push two browsers.
         seedTask?.cancel()
         let name = source.displayName
-        statusLabel.show("Fetching \(name)…", status: .neutral)
-        tableView.setFittedHeaderView(tableHeader)
-        seedTask = ResolveFlow.run(.seed(source), status: statusLabel, showsStages: false, onRecord: { [weak self] record in
+        seedTask = ResolveFlow.run(.seed(source), status: statusLabel, showsStages: false, loadingView: seedLoadingView, onRecord: { [weak self] record in
             guard let self else { return }
             guard let browsable = RecordBrowsing.browsableCollections(of: record).first else {
                 refreshStatus(note: "\(name) returned no entries.", announcing: true)
@@ -281,6 +296,7 @@ final class CatalogsViewController: UIViewController {
             pushItems(of: record, collection: browsable.name)
         }, completion: { [weak self] result in
             guard let self else { return }
+            seedTask = nil
             // The funnel leaves its failure copy on the status line; fold it
             // back into the walk readout so the cursor state never vanishes
             // behind a list's failure.

@@ -4,10 +4,8 @@ import SnapKit
 import UIKit
 
 /// Screen ①: one paste box over the whole pipeline. As text lands, the
-/// pack's offline preview names the record (label, source, what a run would
-/// add) with no network; Resolve then runs recognize → fetch → extract →
-/// assemble with the share text riding along, and shows the record as a
-/// field table with provenance and typed failure states.
+/// the offline preview fills the card from the link and share text.
+/// Resolve adds details to that card as each network step completes.
 ///
 /// Built on LumiKit's scroll stack, whose readable-width pinning reads the
 /// scroll view's own guide, so the page holds still during the iOS 26
@@ -15,9 +13,8 @@ import UIKit
 final class PasteViewController: LMKScrollStackViewController {
     // MARK: - Properties
 
-    private var runTask: Task<Void, Never>?
     /// Waits out the pack load, then previews the box's current text.
-    private var previewTask: Task<Void, Never>?
+    private(set) var previewTask: Task<Void, Never>?
 
     private lazy var inputField: LMKTextView = {
         let field = LMKTextView()
@@ -66,7 +63,6 @@ final class PasteViewController: LMKScrollStackViewController {
     }
 
     isolated deinit {
-        runTask?.cancel()
         previewTask?.cancel()
     }
 
@@ -88,22 +84,19 @@ final class PasteViewController: LMKScrollStackViewController {
 
     @objc private func resolveTapped() {
         view.endEditing(true)
+        guard resolveButton.isEnabled else { return }
+        previewTask?.cancel()
+        previewTask = nil
+        previewLine.clear()
         guard let input = InputParser.input(in: inputField.text ?? "", policy: ExampleStore.shared.pastePolicy) else {
+            recordPanel.clear()
             recordPanel.status.showOutcome("That doesn't look like a link yet.", status: .warning)
             return
         }
-        runTask?.cancel()
-        // A failed resolve must not leave the previous record's browse
-        // affordances live: clear the panel before running.
-        recordPanel.clear()
-        setBusy(true)
-        runTask = ResolveFlow.run(.paste(input), status: recordPanel.status, onRecord: { [weak self] record in
-            guard let self else { return }
-            recordPanel.status.clear()
-            recordPanel.present(record)
-        }, completion: { [weak self] _ in
-            self?.setBusy(false)
-        })
+        resolveButton.isEnabled = false
+        recordPanel.resolve(.paste(input)) { [weak self] in
+            self?.resolveButton.isEnabled = true
+        }
     }
 
     /// The menu bar's Resolve (⌘↩) on iPad and Mac, routed here while this
@@ -115,9 +108,12 @@ final class PasteViewController: LMKScrollStackViewController {
     // MARK: - UI Updates
 
     /// Previews the box's text once the starter pack is in (an instant
-    /// return after the first load), so a paste in the first second after
-    /// launch still gets its line.
+    /// return after the first load). Invalidate both pending and completed
+    /// results immediately when the input changes.
     private func schedulePreview() {
+        recordPanel.clear()
+        previewLine.clear()
+        resolveButton.isEnabled = true
         previewTask?.cancel()
         previewTask = Task { [weak self] in
             await ExampleStore.shared.ready()
@@ -131,14 +127,10 @@ final class PasteViewController: LMKScrollStackViewController {
                 previewLine.show("Not a link yet.", status: .neutral)
                 return
             }
-            previewLine.show(PreviewCopy.line(for: ExampleStore.shared.preview(input)), status: .neutral)
+            let preview = ExampleStore.shared.preview(input)
+            previewLine.show(PreviewCopy.line(for: preview), status: .neutral)
+            recordPanel.preview(preview.record)
         }
-    }
-
-    private func setBusy(_ busy: Bool) {
-        // LMKButton's loading state is the design system's busy affordance:
-        // activity indicator plus blocked interaction in one flag.
-        resolveButton.isLoading = busy
     }
 
     // MARK: - Key Commands

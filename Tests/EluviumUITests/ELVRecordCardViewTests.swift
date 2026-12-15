@@ -47,6 +47,41 @@ struct ELVRecordCardViewTests {
     }
 
     @Test
+    func `A preview with only a display label uses it as the heading until a title arrives`() {
+        var record = ELVRecord(sourceId: "example.trail", kind: "trail", fields: ["label": .text("Shared trail")])
+        let card = ELVRecordCardView()
+        card.configure(with: record)
+        let labels = allViews(of: UILabel.self, in: card)
+        #expect(labels.first { $0.accessibilityTraits.contains(.header) }?.text == "Shared trail")
+        #expect(labels.filter { $0.text == "Shared trail" }.count == 1)
+        record.fields["title"] = .text("Full trail name")
+        card.configure(with: record)
+        #expect(allViews(of: UILabel.self, in: card).first { $0.accessibilityTraits.contains(.header) }?.text == "Full trail name")
+    }
+
+    @Test
+    func `A place card heads with the localized label and shows each spelling and address once`() {
+        var record = ELVRecord(sourceId: "applemaps.place", kind: "place", fields: [
+            "label": .text("Tokyo Tower"), "metaName": .text("Tokyo Tower"),
+            "title": .text("東京タワー"), "sharedName": .text("東京タワー"), "originalPlaceName": .text("東京タワー"),
+            "address": .text("4 Chome"), "pageAddress": .text("4 Chome"),
+        ])
+        let card = ELVRecordCardView()
+        card.configure(with: record)
+        let labels = allViews(of: UILabel.self, in: card)
+        #expect(labels.first { $0.accessibilityTraits.contains(.header) }?.text == "Tokyo Tower")
+        for text in ["Tokyo Tower", "東京タワー", "4 Chome", "originalPlaceName"] {
+            #expect(labels.filter { $0.text == text }.count == 1)
+        }
+
+        record.fields = ["label": .text("Tokyo Tower"), "originalPlaceName": .text(" Tokyo  tower ")]
+        card.configure(with: record)
+        let texts = allViews(of: UILabel.self, in: card).compactMap(\.text)
+        #expect(texts.contains("Tokyo Tower"))
+        #expect(!texts.contains("originalPlaceName"))
+    }
+
+    @Test
     func `A media image field renders a thumbnail through the injected loader; without one, URL text only`() async throws {
         let imageURL = try #require(URL(string: "https://image.chewy.com/catalog/47885_MAIN.jpg"))
         let record = ELVRecord(sourceId: "chewy.product", kind: "product", fields: [
@@ -74,6 +109,14 @@ struct ELVRecordCardViewTests {
         let thumbnails = allViews(of: UIImageView.self, in: card)
         #expect(thumbnails.count == 1)
         #expect(thumbnails.first?.image === expected)
+
+        card.imageLoader = { _ in nil }
+        card.configure(with: record)
+        for task in card.imageLoadTasks {
+            await task.value
+        }
+        #expect(allViews(of: UIImageView.self, in: card).isEmpty)
+        #expect(allViews(of: UILabel.self, in: card).compactMap(\.text).contains(imageURL.absoluteString))
     }
 
     @Test

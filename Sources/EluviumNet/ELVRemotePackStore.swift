@@ -79,7 +79,7 @@ public struct ELVRemotePackStore: Sendable {
             let verified = try ELVPackVerifier.verify(envelope, keys: keys, failureLevel: .debug)
             loaded = try ELVPackLoader.load(verified, capabilities: capabilities, failureLevel: .debug)
         } catch {
-            ELVLog.error(.remote, "Cached remote pack failed to load", private: "path=\(envelopeURL.path)", error: error)
+            ELVLog.diagnostic(.error, .remote, "Cached remote pack failed to load", private: "path=\(envelopeURL.path)", error: error)
             throw error
         }
         guard let bundledVersion, ELVPackVersion.compare(loaded.pack.packVersion, bundledVersion) == .orderedAscending else {

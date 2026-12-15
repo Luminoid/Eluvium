@@ -63,12 +63,16 @@ public struct ELVPipeline: Sendable {
     /// the run fetches.
     public typealias ExpansionHandler = @Sendable (ELVPreview) -> Void
 
+    /// A cumulative, provisional record while another step is pending.
+    /// Show `preview(input:)` first. The return value of `run` is authoritative.
+    public typealias UpdateHandler = @Sendable (ELVRecord) -> Void
+
     /// Share sheets hand out `http://` links (Xiaohongshu's xhslink does);
     /// the egress policy is https-only and ATS refuses plain http inside an
     /// app anyway, so the front door upgrades the scheme instead of failing
     /// every such paste with an opaque transport error.
-    public func run(url inputURL: URL, progress: ProgressHandler? = nil) async -> ELVPipelineRun {
-        await run(input: ELVPastedInput(url: inputURL), progress: progress)
+    public func run(url inputURL: URL, progress: ProgressHandler? = nil, onUpdate: UpdateHandler? = nil) async -> ELVPipelineRun {
+        await run(input: ELVPastedInput(url: inputURL), progress: progress, onUpdate: onUpdate)
     }
 
     /// Runs pasted input: its link through the stages, with the blurb
@@ -80,13 +84,14 @@ public struct ELVPipeline: Sendable {
         input: ELVPastedInput,
         userLabel: String? = nil,
         progress: ProgressHandler? = nil,
-        expanded: ExpansionHandler? = nil
+        expanded: ExpansionHandler? = nil,
+        onUpdate: UpdateHandler? = nil
     ) async -> ELVPipelineRun {
         let started = ContinuousClock.now
         let upgraded = ELVURLPolicy.httpsUpgraded(input.url)
         var trace = ELVRunTrace(inputHost: ELVLogFormat.traceHost(upgraded))
         let paste = ELVPasteContext(input: input, userLabel: userLabel)
-        let result = await run(url: upgraded, chased: false, captured: false, origin: nil, paste: paste, progress: progress, expanded: expanded, trace: &trace)
+        let result = await run(url: upgraded, chased: false, captured: false, origin: nil, paste: paste, progress: progress, expanded: expanded, onUpdate: onUpdate, trace: &trace)
         return finish(result, trace: trace, started: started, input: upgraded)
     }
 
@@ -101,7 +106,7 @@ public struct ELVPipeline: Sendable {
     /// that has no recognizable input URL. The seed is pack-authored text
     /// under the same egress review as any step URL, and every fetch it
     /// triggers still passes the egress policy.
-    public func runSeed(sourceId: String, progress: ProgressHandler? = nil) async -> ELVPipelineRun {
+    public func runSeed(sourceId: String, progress: ProgressHandler? = nil, onUpdate: UpdateHandler? = nil) async -> ELVPipelineRun {
         let started = ContinuousClock.now
         var trace = ELVRunTrace()
         guard let source = pack.source(withId: sourceId), let seed = source.seed,
@@ -113,7 +118,7 @@ public struct ELVPipeline: Sendable {
         let upgraded = ELVURLPolicy.httpsUpgraded(seedURL)
         trace.inputHost = ELVLogFormat.traceHost(upgraded)
         trace.sourceIds.append(source.id)
-        let result = await run(source: source, params: [:], inputURL: upgraded, chased: false, origin: nil, paste: nil, progress: progress, trace: &trace)
+        let result = await run(source: source, params: [:], inputURL: upgraded, chased: false, origin: nil, paste: nil, progress: progress, onUpdate: onUpdate, trace: &trace)
         return finish(result, trace: trace, started: started, input: upgraded)
     }
 
@@ -126,6 +131,13 @@ public struct ELVPipeline: Sendable {
         return ELVPipelineRun(result: result, trace: trace)
     }
 
+    private func publishExpansion(_ url: URL, paste: ELVPasteContext?, expanded: ExpansionHandler? = nil, onUpdate: UpdateHandler?) {
+        guard !Task.isCancelled, expanded != nil || onUpdate != nil else { return }
+        let preview = pack.preview(url: ELVURLPolicy.httpsUpgraded(url), paste: paste)
+        expanded?(preview)
+        onUpdate?(preview.record)
+    }
+
     /// `origin` is the URL a canonical capture rewrote (nil before any
     /// capture): what an `{origin}` step URL fetches.
     private func run(
@@ -136,6 +148,7 @@ public struct ELVPipeline: Sendable {
         paste: ELVPasteContext?,
         progress: ProgressHandler?,
         expanded onExpanded: ExpansionHandler? = nil,
+        onUpdate: UpdateHandler?,
         trace: inout ELVRunTrace
     ) async -> ELVPipelineResult {
         progress?(.recognize)
@@ -178,8 +191,8 @@ public struct ELVPipeline: Sendable {
                     chase.notes.append("expanded to \(ELVLogFormat.host(expanded))")
                     trace.steps.append(chase)
                     trace.notes.append("redirector \(matched.id) chased to \(ELVLogFormat.host(expanded))")
-                    onExpanded?(pack.preview(url: ELVURLPolicy.httpsUpgraded(expanded), paste: paste))
-                    return await run(url: expanded, chased: true, captured: captured, origin: origin, paste: paste, progress: progress, trace: &trace)
+                    publishExpansion(expanded, paste: paste, expanded: onExpanded, onUpdate: onUpdate)
+                    return await run(url: expanded, chased: true, captured: captured, origin: origin, paste: paste, progress: progress, onUpdate: onUpdate, trace: &trace)
                 } catch is CancellationError {
                     failure = Self.cancelledMarker
                 } catch {
@@ -192,9 +205,9 @@ public struct ELVPipeline: Sendable {
                 trace.steps.append(chase)
                 return .failed(failure, sourceId: matched.id)
             }
-            return await run(source: matched, params: recognition.params, inputURL: inputURL, chased: chased, origin: origin, paste: paste, progress: progress, trace: &trace)
+            return await run(source: matched, params: recognition.params, inputURL: inputURL, chased: chased, origin: origin, paste: paste, progress: progress, onUpdate: onUpdate, trace: &trace)
         }
-        return await runFloors(inputURL: inputURL, paste: paste, progress: progress, trace: &trace)
+        return await runFloors(inputURL: inputURL, paste: paste, progress: progress, onUpdate: onUpdate, trace: &trace)
     }
 
     /// The paste as one source sees it: stamped with that source's brand, so
@@ -225,7 +238,7 @@ public struct ELVPipeline: Sendable {
     /// still returned (a link card with the URL and its hash id): floors
     /// are the "every URL produces something" contract, so the empty-record
     /// drift rule for recognized sources deliberately does not apply here.
-    private func runFloors(inputURL: URL, paste pasted: ELVPasteContext?, progress: ProgressHandler?, trace: inout ELVRunTrace) async -> ELVPipelineResult {
+    private func runFloors(inputURL: URL, paste pasted: ELVPasteContext?, progress: ProgressHandler?, onUpdate: UpdateHandler?, trace: inout ELVRunTrace) async -> ELVPipelineResult {
         guard !pack.genericFloors.isEmpty else { return .unrecognized }
         trace.usedFloors = true
 
@@ -279,7 +292,10 @@ public struct ELVPipeline: Sendable {
                 trace.sourceIds.append(floor.id)
                 trace.fieldMisses = ELVExtractor.misses(fields: floor.fields, result: extracted)
                 trace.nativeOpFailures = extracted.nativeOpFailures
-                if let rendered = await renderFloor(floor, url: inputURL, status: response.status, prior: extracted, paste: pasted, progress: progress, trace: &trace) {
+                if let rendered = await renderFloor(
+                    floor, url: inputURL, status: response.status, prior: extracted, paste: pasted, progress: progress, trace: &trace,
+                    beforeRender: { onUpdate?(record) }
+                ) {
                     return rendered
                 }
                 progress?(.assemble)
@@ -323,12 +339,14 @@ public struct ELVPipeline: Sendable {
         prior: ELVExtractor.FieldResult?,
         paste pasted: ELVPasteContext?,
         progress: ProgressHandler?,
-        trace: inout ELVRunTrace
+        trace: inout ELVRunTrace,
+        beforeRender: () -> Void = {}
     ) async -> ELVPipelineResult? {
         guard let renderer = domRenderer,
               let step = floor.fetch?.resolvedSteps.first(where: { $0.mode == ELVFetchModes.dom }),
               step.permits(url: url, didProduce: true, lastStatus: status, extracted: prior?.values ?? [:], brand: floor.title)
         else { return nil }
+        if !Task.isCancelled { beforeRender() }
         var stepTrace = ELVStepTrace(sourceId: floor.id, index: 1, mode: ELVFetchModes.dom, host: ELVLogFormat.traceHost(url))
         let started = ContinuousClock.now
         do {
@@ -407,6 +425,7 @@ public struct ELVPipeline: Sendable {
         origin: URL?,
         paste pasted: ELVPasteContext?,
         progress: ProgressHandler?,
+        onUpdate: UpdateHandler?,
         trace: inout ELVRunTrace
     ) async -> ELVPipelineResult {
         let recognition = ELVRecognition(sourceId: source.id, params: paramsIn)
@@ -421,10 +440,12 @@ public struct ELVPipeline: Sendable {
         var skippedModes: [String] = []
         var didProduce = false
         var lastStatus = 0
+        var namePage: ELVFetchStep?
         var extracted = ELVExtractor.FieldResult(values: [:], provenance: [:])
         var context = ELVExtractionContext(url: canonicalURL, params: recognition.params, paste: paste)
         var timedOutCapture: ELVCanonicalCapture?
         var stepCollections: [String: [ELVRecord]] = [:]
+        var pendingUpdate = false
         // Each producing step's misses and op failures, merged against the
         // final field set once the loop ends.
         var stepMisses: [ELVFieldMiss] = []
@@ -448,8 +469,20 @@ public struct ELVPipeline: Sendable {
                 continue
             }
 
+            // Wait for the next admitted step. A declined retry or a
+            // single-step source needs no second assembly of the final card.
+            if pendingUpdate, let onUpdate, !Task.isCancelled {
+                var partial = context
+                partial.fields = extracted.values
+                onUpdate(ELVAssembler.assemble(source: source, context: partial, preExtracted: extracted, extraCollections: stepCollections))
+                pendingUpdate = false
+            }
             let started = ContinuousClock.now
-            let outcome = await execute(step: step, source: source, canonicalURL: canonicalURL, origin: origin, params: recognition.params, paste: paste, progress: progress, trace: &stepTrace)
+            let outcome = await execute(
+                step: step, source: source, canonicalURL: canonicalURL, origin: origin,
+                matchedID: ELVPlaceNames.text(extracted.values["mapKitPlaceID"]),
+                params: recognition.params, paste: paste, progress: progress, trace: &stepTrace
+            )
             stepTrace.duration = ContinuousClock.now - started
             switch outcome {
             case let .produced(stepContext, status, stepExtracted, collections, missedCapture):
@@ -460,6 +493,12 @@ public struct ELVPipeline: Sendable {
                 opFailures += stepExtracted.nativeOpFailures
                 lastStatus = status
                 context = stepContext
+                // Reuse the page that supplied the primary name. A retry can
+                // be the first response with actual place metadata.
+                if step.mode == ELVFetchModes.http, step.url == nil || step.url == "{origin}",
+                   namePage == nil || (extracted.values["metaName"] == nil && stepExtracted.values["metaName"] != nil) {
+                    namePage = step
+                }
                 // Composite escalation merges fill-empty: the new
                 // step wins where it produced; fields only an earlier step
                 // extracted carry forward, so a thinner escalated page can't
@@ -475,6 +514,7 @@ public struct ELVPipeline: Sendable {
                     }
                 }
                 if let missedCapture { timedOutCapture = missedCapture }
+                pendingUpdate = !stepExtracted.values.isEmpty || collections?.isEmpty == false
             case let .capturedCanonical(canonical):
                 stepTrace.outcome = .capturedCanonical
                 trace.steps.append(stepTrace)
@@ -483,7 +523,8 @@ public struct ELVPipeline: Sendable {
                 // like a redirector's expansion — the iOS share
                 // becomes the desktop share, and the re-recognized source
                 // (gmaps.place), not the capturing one, owns the pin.
-                return await run(url: canonical, chased: chased, captured: true, origin: canonicalURL, paste: pasted, progress: progress, trace: &trace)
+                publishExpansion(canonical, paste: pasted, onUpdate: onUpdate)
+                return await run(url: canonical, chased: chased, captured: true, origin: canonicalURL, paste: pasted, progress: progress, onUpdate: onUpdate, trace: &trace)
             case let .failed(failure):
                 stepTrace.outcome = .failed(failure)
                 trace.steps.append(stepTrace)
@@ -511,10 +552,16 @@ public struct ELVPipeline: Sendable {
             return .failed(.formatDrift("no fetch step ran: every step's when condition declined the input"), sourceId: source.id)
         }
 
+        extracted = await fillGooglePlaceDetails(source: source, step: namePage, context: context, extracted: extracted, status: &lastStatus, onUpdate: onUpdate, trace: &trace)
         progress?(.assemble)
         var enriched = context
         enriched.fields = extracted.values
         var record = ELVAssembler.assemble(source: source, context: enriched, preExtracted: extracted, extraCollections: stepCollections)
+        if let namePage, ![403, 429].contains(lastStatus) {
+            let index = (trace.steps.last?.index ?? (steps.count - 1)) + 1
+            await enrichPlaceName(in: &record, source: source, url: canonicalURL, step: namePage, index: index, onUpdate: onUpdate, trace: &trace)
+        }
+        if Task.isCancelled { return .failed(Self.cancelledMarker, sourceId: source.id) }
         if let capture = timedOutCapture {
             // The timeout diagnostic: extraction fell through without the
             // canonical URL. Rides provenance — the model's attribution
@@ -525,7 +572,7 @@ public struct ELVPipeline: Sendable {
             )
             trace.notes.append("canonical capture timed out after \(capture.maxPolls) polls")
         }
-        trace.fieldMisses = mergedMisses(stepMisses, filled: extracted.values)
+        trace.fieldMisses = mergedMisses(stepMisses, filled: extracted.values.merging(record.fields) { existing, _ in existing })
         trace.nativeOpFailures = opFailures
         // A recognized source that answered and yielded nothing at all (no
         // field, no child) has drifted: the page format moved out from under
@@ -540,6 +587,127 @@ public struct ELVPipeline: Sendable {
             return .failed(.formatDrift("no fields extracted"), sourceId: source.id)
         }
         return .record(record)
+    }
+
+    /// A coordinate-only share may resolve to a feature before its panel
+    /// loads. Fetch that feature once with the declared page selectors.
+    /// Only the original URL step owns the pin, label hint and identity.
+    private func fillGooglePlaceDetails(
+        source: ELVSource, step: ELVFetchStep?, context: ELVExtractionContext, extracted: ELVExtractor.FieldResult,
+        status: inout Int, onUpdate: UpdateHandler?, trace: inout ELVRunTrace
+    ) async -> ELVExtractor.FieldResult {
+        guard source.id == "gmaps.place.mapkit", let step, step.fields != nil,
+              let share = context.url, let render = trace.steps.last, render.mode == ELVFetchModes.dom, render.outcome == .produced,
+              let target = render.finalURL, ELVRequestLocalization.googlePlacePageURL(share, render: true) != share,
+              ELVRequestLocalization.googleIdentifiedLanding(target, matches: share),
+              ["metaName", "image", "address"].contains(where: { extracted.values[$0] == nil }),
+              !Task.isCancelled, ![403, 429].contains(status) else { return extracted }
+        onUpdate?(ELVAssembler.assemble(source: source, context: context, preExtracted: extracted))
+        var entry = ELVStepTrace(sourceId: source.id, index: render.index + 1, mode: step.mode, host: ELVLogFormat.traceHost(target))
+        entry.notes.append("identified place page")
+        let started = ContinuousClock.now
+        let result = await execute(
+            step: step, source: source, canonicalURL: target, origin: nil, matchedID: nil,
+            params: context.params, paste: context.paste, progress: nil, trace: &entry
+        )
+        entry.duration = ContinuousClock.now - started
+        defer { trace.steps.append(entry) }
+        switch result {
+        case let .produced(_, code, fields, _, _):
+            status = code
+            entry.outcome = .produced
+            entry.extracted = fields.values.count
+            return merged(previous: fields, with: extracted)
+        case let .failed(failure):
+            status = failureStatus(failure) ?? status
+            entry.outcome = .failed(failure)
+        case .cancelled: entry.outcome = .cancelled
+        case .capturedCanonical: entry.outcome = .failed(.formatDrift("unexpected capture on identified place page"))
+        }
+        return extracted
+    }
+
+    /// When a place page gives only one spelling, read the same page at
+    /// most once in its local language. Reuse only the name selectors.
+    /// The first pass owns the label, pin, address, image and all lookups.
+    private func enrichPlaceName(in record: inout ELVRecord, source: ELVSource, url: URL, step: ELVFetchStep, index: Int, onUpdate: UpdateHandler?, trace: inout ELVRunTrace) async {
+        guard !Task.isCancelled else { return }
+        // A verified pin may still have a usable name after a thin map page.
+        // Never use a search query, the user's label or a viewport as that proof.
+        let field = record.fields["metaName"] == nil && record.fields["placeName"] != nil ? "placeName" : "metaName"
+        let pinned = record.fields["geo"] != nil ? ELVPlaceNames.text(record.fields["sharedName"]) : nil
+        guard let primary = ELVPlaceNames.text(record.fields[field]) ?? ELVPlaceNames.text(record.fields["mapKitName"]) ?? pinned,
+              !ELVLabelResolver.isWeak(primary, brand: source.title),
+              let language = ELVPlaceNames.alternateLanguage(for: record.fields, url: url) else { return }
+        if let original = ELVPlaceNames.text(record.fields["originalPlaceName"]) {
+            // A URL slug may be a third language or an older name. Keep it as
+            // a fallback, but don't repeat a language-tagged or local result.
+            guard original == ELVPlaceNames.text(record.fields["sharedName"]),
+                  !ELVPlaceNames.hasLocalSpelling(original, language: language, url: url) else { return }
+        }
+        let selectors = (step.fields ?? source.fields).filter { $0.name == field || $0.name == "metaNameRaw" }
+        guard !selectors.isEmpty else { return }
+        let apple = source.id == "applemaps.place" || source.id == "applemaps.place.mapkit"
+        let google = source.id == "gmaps.place" || source.id == "gmaps.place.mapkit"
+        let page = if apple {
+            ELVRequestLocalization.applePlacePageURL(url, matchedID: ELVPlaceNames.text(record.fields["mapKitPlaceID"]))
+        } else if google, let landing = trace.steps.last(where: { $0.sourceId == source.id && $0.outcome == .produced && $0.mode == ELVFetchModes.dom })?.finalURL,
+                  ELVRequestLocalization.googleIdentifiedLanding(landing, matches: url) {
+            landing
+        } else {
+            google && step.when != nil ? ELVRequestLocalization.googlePlacePageURL(url) : url
+        }
+        onUpdate?(record)
+        let started = ContinuousClock.now
+        var entry = ELVStepTrace(sourceId: source.id, index: index, mode: ELVFetchModes.http, host: ELVLogFormat.traceHost(page))
+        entry.notes.append("local place name")
+        defer {
+            entry.duration = ContinuousClock.now - started
+            trace.steps.append(entry)
+        }
+        do {
+            let response = try await ELVRequestLocalization.$requestedLanguage.withValue(language) {
+                let budget = ELVFetchBudget(maxBytes: min(step.maxBytes ?? ELVFetchBudget.standard.maxBytes, 1_000_000), timeout: 5)
+                return try await fetcher.fetch(page, persona: .resolve(step.ua), budget: budget)
+            }
+            self.record(response, into: &entry)
+            entry.outcome = .produced
+            entry.extracted = 0
+            let expected = ELVRequestLocalization.url(page, language: language)
+            guard (200 ... 299).contains(response.status) else { return }
+            if apple {
+                guard ELVRequestLocalization.applePlaceLanding(response.finalURL, matches: page) else { return }
+            } else if google {
+                let reference = ELVRequestLocalization.googleIdentifiedLanding(page, matches: url) ? page : url
+                guard ELVRequestLocalization.googlePlaceLanding(response.finalURL, matches: reference) else { return }
+            } else if let path = ELVRequestLocalization.tabelogRestaurantPath(expected) {
+                guard ELVRequestLocalization.tabelogRestaurantPath(response.finalURL) == path else { return }
+            } else {
+                guard [url.host, expected.host].contains(response.finalURL.host),
+                      response.finalURL.path == expected.path else { return }
+            }
+            var context = ELVExtractionContext(url: url, document: ELVDocument(html: response.bodyText))
+            if apple, !ELVMapPage.prepareAppleCard(in: &context, requestedURL: page, originalURL: url, primaryGeo: record.fields["geo"]) {
+                throw ELVFetchFailure.formatDrift("map place identity changed in the alternate card")
+            }
+            if source.kind == "lodging" {
+                try Self.validateProperty(response.finalURL, from: url, document: context.document)
+            }
+            let alternate = ELVRequestLocalization.$requestedLanguage.withValue(language) {
+                ELVExtractor.extract(fields: selectors, context: context)
+            }
+            guard let name = ELVPlaceNames.distinct(ELVPlaceNames.text(alternate.values[field]), from: primary),
+                  !ELVLabelResolver.isWeak(name, brand: source.title),
+                  ELVPlaceNames.distinct(name, from: ELVPlaceNames.text(record.fields["address"])) != nil,
+                  ELVPlaceNames.distinct(name, from: ELVPlaceNames.text(record.fields["label"])) != nil else { return }
+            record.fields["originalPlaceName"] = .text(name)
+            record.provenance["originalPlaceName"] = alternate.provenance[field]
+            entry.extracted = 1
+        } catch is CancellationError {
+            entry.outcome = .cancelled
+        } catch {
+            entry.outcome = .failed(.folding(error))
+        }
     }
 
     /// Folds the producing steps' misses into the run's: a field any step
@@ -561,6 +729,15 @@ public struct ELVPipeline: Sendable {
         return merged
     }
 
+    /// Re-check egress even when a renderer is injected. A pinned share
+    /// already owns its record. Keep its URL and check the captured name
+    /// and pin in the place landing guard instead of re-entering recognition.
+    private func captureForRecognition(_ result: ELVDOMResult, resolvingPin: Bool) throws -> URL? {
+        guard let canonical = result.canonicalURL else { return nil }
+        if let reason = ELVEgressPolicy.violation(canonical) { throw ELVFetchFailure.egressBlocked(reason) }
+        return resolvingPin ? nil : canonical
+    }
+
     /// Executes one fetch step end to end: URL template resolution, the
     /// mode's transport, and the awaited field extraction. Cross-step
     /// concerns stay with the caller; the step's trace facts land in
@@ -570,13 +747,24 @@ public struct ELVPipeline: Sendable {
         source: ELVSource,
         canonicalURL: URL,
         origin: URL?,
+        matchedID: String?,
         params: [String: String],
         paste: ELVPasteContext?,
         progress: ProgressHandler?,
         trace stepTrace: inout ELVStepTrace
     ) async -> StepOutcome {
         do {
-            let stepURL = try resolvedURL(step: step, base: canonicalURL, origin: origin, params: params)
+            let googlePlace = source.id == "gmaps.place" || source.id == "gmaps.place.mapkit"
+            // A captured Google place has its own identity. Retrying the
+            // pre-capture search loses its ID and compares unrelated paths.
+            let requestedURL = try resolvedURL(step: step, base: canonicalURL, origin: googlePlace ? nil : origin, params: params)
+            let applePlace = (source.id == "applemaps.place" || source.id == "applemaps.place.mapkit") && step.mode == ELVFetchModes.http
+            let retryPlace = googlePlace && step.when != nil && requestedURL == canonicalURL
+            let stepURL = if applePlace {
+                ELVRequestLocalization.applePlacePageURL(requestedURL, matchedID: matchedID)
+            } else {
+                retryPlace ? ELVRequestLocalization.googlePlacePageURL(requestedURL, render: step.mode == ELVFetchModes.dom) : requestedURL
+            }
             stepTrace.host = ELVLogFormat.traceHost(stepURL)
             var stepContext: ELVExtractionContext
             var stepTruncated = false
@@ -593,18 +781,14 @@ public struct ELVPipeline: Sendable {
                 // injected; binding it here states that fact where the type
                 // system can see it, and a dom step that somehow reached the
                 // URL-transport branch below fails typed in `makeContext`.
-                let rendered = try await renderDOM(step: step, source: source, url: stepURL, params: params, renderer: renderer, trace: &stepTrace)
-                let result = rendered.result
-                if let canonical = result.canonicalURL {
-                    // Every capture result passes egress before being
-                    // surfaced: the renderer already refuses
-                    // violating captures, but the renderer is an
-                    // injected seam, so the pipeline re-checks.
-                    if let reason = ELVEgressPolicy.violation(canonical) {
-                        throw ELVFetchFailure.egressBlocked(reason)
-                    }
-                    return .capturedCanonical(canonical)
+                var renderStep = step
+                let resolvingPin = retryPlace && stepURL != requestedURL
+                if resolvingPin {
+                    renderStep.captureCanonical = pack.source(withId: "gmaps.share")?.fetch?.resolvedSteps.compactMap(\.captureCanonical).first
                 }
+                let rendered = try await renderDOM(step: renderStep, source: source, url: stepURL, params: params, renderer: renderer, trace: &stepTrace)
+                let result = rendered.result
+                if let canonical = try captureForRecognition(result, resolvingPin: resolvingPin) { return .capturedCanonical(canonical) }
                 stepContext = rendered.context
                 if !result.settled { unsettledRender = result }
                 // Capture declared, applicable (the input lacked the
@@ -622,6 +806,24 @@ public struct ELVPipeline: Sendable {
                 status = fetched.status
                 stepTruncated = fetched.truncated
             }
+            if applePlace, let landing = stepTrace.finalURL {
+                guard ELVRequestLocalization.applePlaceLanding(landing, matches: stepURL) else {
+                    throw ELVFetchFailure.formatDrift("map place identity changed on redirect")
+                }
+                guard ELVMapPage.prepareAppleCard(in: &stepContext, requestedURL: stepURL, originalURL: canonicalURL) else {
+                    throw ELVFetchFailure.formatDrift("map place identity changed in the card")
+                }
+            } else if googlePlace, let landing = stepTrace.finalURL {
+                guard ELVRequestLocalization.googlePlaceLanding(landing, matches: requestedURL) else {
+                    throw ELVFetchFailure.formatDrift("map place identity changed on redirect")
+                }
+                stepContext.url = canonicalURL
+            } else if step.url == nil, step.mode != ELVFetchModes.none, let landing = stepTrace.finalURL, landing != canonicalURL || source.kind == "lodging" {
+                try validateLanding(landing, from: canonicalURL, step: step, source: source, context: &stepContext)
+                // A property page can add default dates or replace the user's
+                // dates. Only the shared link describes the intended stay.
+                if source.kind == "lodging" { stepContext.url = canonicalURL }
+            }
             stepContext.paste = paste
             progress?(.extract)
             // Step-scoped extraction: a step that declares `fields`
@@ -630,7 +832,12 @@ public struct ELVPipeline: Sendable {
             // the source ladder runs against every step as always. Awaited
             // so async native ops (place.mapKitLookup) serve field
             // candidates; sync-only sources behave identically.
-            let extracted = try await ELVExtractor.extractAsync(fields: step.fields ?? source.fields, context: stepContext)
+            var extracted = try await ELVExtractor.extractAsync(fields: step.fields ?? source.fields, context: stepContext)
+            if googlePlace, step.mode == ELVFetchModes.none, let origin, extracted.values["locality"] == nil,
+               let locality = ELVRequestLocalization.googleShareLocality(origin, canonical: canonicalURL) {
+                extracted.values["locality"] = .text(locality)
+                extracted.provenance["locality"] = ELVProvenance(origin: "urlQuery:q")
+            }
             // Step-scoped collections evaluate against THIS step's context,
             // not whichever step happens to run last.
             var stepCollections: [String: [ELVRecord]]?
@@ -663,6 +870,41 @@ public struct ELVPipeline: Sendable {
             // domain and code, not a bare -1.
             return .failed(ELVFetchFailure.folding(error))
         }
+    }
+
+    /// Some property pages keep the requested URL in the browser while
+    /// advertising a different hotel in the social metadata.
+    private static func validateProperty(_ landing: URL, from url: URL, document: ELVDocument) throws {
+        guard ELVLodgingURL.matchesLanding(landing, from: url) else {
+            throw ELVFetchFailure.formatDrift("property identity changed on redirect")
+        }
+        if let advertised = document.metas["og:url"], let target = ELVURLPolicy.resolve(advertised, relativeTo: landing),
+           !ELVLodgingURL.matchesLanding(target, from: url) {
+            throw ELVFetchFailure.formatDrift("property identity changed in page metadata")
+        }
+    }
+
+    /// A category page or a different item must never replace the title,
+    /// price, rating or media of a previously recognized detail URL.
+    private func validateLanding(_ landing: URL, from url: URL, step: ELVFetchStep, source: ELVSource, context: inout ELVExtractionContext) throws {
+        if source.kind == "lodging" {
+            try Self.validateProperty(landing, from: url, document: context.document)
+            if landing == url { return }
+        }
+        if let path = ELVRequestLocalization.tabelogRestaurantPath(url) {
+            guard ELVRequestLocalization.tabelogRestaurantPath(landing) == path else {
+                throw ELVFetchFailure.formatDrift("restaurant identity changed on redirect")
+            }
+            // Localizing the request must not change the share's URL-derived ID.
+            context.url = url
+            return
+        }
+        guard step.fields == nil, source.fetch?.resolvedSteps.first?.mode == ELVFetchModes.none else { return }
+        let ids = ELVAssembler.pageIdentities(source: source, url: url, strongNamespaces: pack.strongNamespaces)
+        guard !ids.isEmpty else { return }
+        guard pack.registry.recognize(landing)?.sourceId == source.id,
+              ids.isSubset(of: ELVAssembler.pageIdentities(source: source, url: landing, strongNamespaces: pack.strongNamespaces))
+        else { throw ELVFetchFailure.formatDrift("detail identity changed on redirect") }
     }
 
     /// Why an unsettled render that produced nothing failed.

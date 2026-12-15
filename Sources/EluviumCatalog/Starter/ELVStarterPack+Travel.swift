@@ -1,3 +1,91 @@
+/// The HTTP and rendered passes declare identical scoped fields. This keeps
+/// the lookup in the URL step and gives the second pass the same photo rules.
+private let googlePlacePageFields = """
+[
+  { "name": "metaNameRaw", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "name" }] },
+  { "name": "metaName", "candidates": [
+    { "from": { "native": "place.littleEndianLabel@1", "input": { "label": "$field.metaNameRaw" } }, "select": "label", "pipe": [{ "split": "," }, "first", "trim"] }
+  ]},
+  { "name": "originalPlaceName", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "originalPlaceName" }] },
+  { "name": "placeCountryCode", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "placeCountryCode" }] },
+  { "name": "address", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "address" }] },
+  { "name": "locality", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "locality" }] },
+  { "name": "placeType", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "type" }] },
+  { "name": "category", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "category" }] },
+  { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] },
+  { "name": "image", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "image" }] }
+]
+"""
+
+/// A web place card may publish a localized name and photo. Legacy query
+/// links, directions and native app links stay on their offline path.
+private func applePlacePageFetch(mapKit: Bool) -> String {
+    /// The optional lookup only runs for missing details. All three fields
+    /// use the same input so a single exact-ID request serves the page.
+    func fallback(_ field: String) -> String {
+        guard mapKit else { return "" }
+        return #", { "from": { "native": "place.mapKitLookup@2", "input": { "appleID": "page" } }, "select": "\#(field)" }"#
+    }
+    return """
+    { "mode": "composite", "steps": [
+      { "mode": "none" },
+      { "mode": "http", "ua": "mobileSafari", "when": { "pathRegex": "^/place(/|$)" },
+        "fields": [
+          { "name": "pageGeo", "candidates": [
+            { "from": { "native": "maps.applePage@1" }, "select": "geo" },
+            { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "geo" }\(fallback("geo"))
+          ]},
+          { "name": "metaName", "candidates": [
+            { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+            { "from": { "native": "maps.applePage@1" }, "select": "name" }\(fallback("name"))
+          ]},
+          { "name": "originalPlaceName", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "originalPlaceName" }] },
+          { "name": "placeCountryCode", "candidates": [
+            { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "placeCountryCode" },
+            { "from": { "native": "maps.applePage@1" }, "select": "placeCountryCode" }
+          ]},
+          { "name": "pageAddress", "candidates": [
+            { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "address" },
+            { "from": { "native": "maps.applePage@1" }, "select": "address" }\(fallback("address"))
+          ]},
+          { "name": "image", "candidates": [{ "from": { "native": "maps.applePage@1" }, "select": "image" }] }
+        ]
+      }
+    ]}
+    """
+}
+
+/// Vrbo's numeric reference belongs to the property path, not a search
+/// result, redirect parameter, or arbitrary numeric prefix.
+private let vrboPropertyPath = #"(?i)^https?://[^/?#]+/(?:[a-z]{2}(?:-[a-z]{2})?/)?p?([1-9][0-9]{5,14})(?:ha|vb)?/?(?:[?#]|$)"#
+
+/// Wait for a venue heading. A booking site's default social tags may be
+/// present before the requested venue has rendered.
+private let bookingPageFetch = """
+{ "mode": "composite", "steps": [
+  { "mode": "none" },
+  { "mode": "http", "ua": "desktopSafari" },
+  { "mode": "dom", "ua": "desktopSafari", "when": "placeThin", "skipOnStatus": [403, 429],
+    "settle": { "signals": ["h1:not(:empty)"], "maxPolls": 8 }, "regions": ["h1"] }
+]}
+"""
+
+/// The shared place node keeps precedence over venue-specific page data.
+/// Name comes before title so an offline slug cannot win over a page heading.
+private let bookingPageFields = """
+{ "name": "placeName", "candidates": [
+  { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+  { "from": { "native": "travel.bookingPage@1" }, "select": "name" }
+]},
+{ "name": "image", "candidates": [
+  { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "image" },
+  { "from": { "native": "travel.bookingPage@1" }, "select": "image" }
+]},
+{ "name": "pageAddress", "candidates": [{ "from": { "native": "travel.bookingPage@1" }, "select": "address" }] },
+{ "name": "summary", "candidates": [{ "from": { "native": "travel.bookingPage@1" }, "select": "summary" }] },
+{ "name": "siteName", "candidates": [{ "from": { "meta": "og:site_name" } }] }
+"""
+
 /// The travel + maps chunks of the starter pack: short-link redirector,
 /// Google/Apple Maps, trails, flights, the lodging family, reviews, and
 /// tours. Composition contract in ELVStarterPack.swift (declaration order
@@ -108,7 +196,7 @@
 /// `gmaps.directions`, the app-scheme sources (`gmaps.applink`,
 /// `applemaps.applink`, `flighty.applink`; URL-only, so an app link never
 /// leaves the device), `applemaps.place.mapkit` (Apple Maps' MapKit
-/// shadow, on maps.apple.com only so the bare maps.apple short host stays
+/// shadow, on the global and regional web hosts so the maps.apple short host stays
 /// the redirector's), `flighty.link` (flighty.app deep links, URL-only),
 /// and `dining.reservations`. The Google place sources match any Google
 /// ccTLD by brand, read the place page's metas in a step scoped to the
@@ -121,9 +209,7 @@
 ///
 /// The 2026-10-31 pass (packVersion `2026.10.31-starter.1`): the Google
 /// place sources read the page's `og:image` as `image`, kept only when it
-/// is a place photo (a `googleusercontent.com` host; the product icon and
-/// static-map fallbacks Google serves for a photo-less place are refused by
-/// the regex rung, so a record never carries a logo as its picture), and
+/// is a place photo or a Street View thumbnail, and
 /// the meta classifier gains a `shopping` category (shop / store / market /
 /// mall types) between food and attraction, so a department store or a
 /// drugstore is a shopping stop while a coffee shop stays food.
@@ -157,7 +243,8 @@ let starterTravelMapsJSON = """
       "examples": [
         { "input": "https://maps.app.goo.gl/372N2pn6HcSTEA4w6", "expect": { "kind": "place", "nonEmpty": ["title"] } },
         { "input": "https://maps.app.goo.gl/Q2YzQehRD1hTZJRA6?g_st=ic", "expect": { "kind": "place", "nonEmpty": ["title"] } },
-        { "input": "https://maps.app.goo.gl/n4iYsKAYcxnpNxjG8", "expect": { "kind": "place", "nonEmpty": ["title"] } }
+        { "input": "https://maps.app.goo.gl/n4iYsKAYcxnpNxjG8",
+          "expect": { "kind": "place", "nonEmpty": ["title", "metaName", "address", "geo", "image"], "textIfPresent": { "placeCountryCode": "PE" } } }
       ]
     },
     {
@@ -202,72 +289,20 @@ let starterTravelMapsJSON = """
             "mode": "http",
             "ua": "crawler",
             "url": "{origin}",
-            "fields": [
-              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
-              {
-                "name": "metaName",
-                "candidates": [
-                  {
-                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
-                    "select": "label",
-                    "pipe": [{"split": ","}, "first", "trim"]
-                  }
-                ]
-              },
-              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
-              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
-              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
-              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
-              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
-              {
-                "name": "image",
-                "candidates": [
-                  {
-                    "from": {"meta": "og:image"},
-                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
-                    "as": "image"
-                  }
-                ]
-              }
-            ]
+            "fields": \(googlePlacePageFields)
           },
           {
             "mode": "http",
             "ua": "desktopSafari",
             "url": "{origin}",
-            "fields": [
-              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
-              {
-                "name": "metaName",
-                "candidates": [
-                  {
-                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
-                    "select": "label",
-                    "pipe": [{"split": ","}, "first", "trim"]
-                  }
-                ]
-              },
-              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
-              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
-              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
-              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
-              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
-              {
-                "name": "image",
-                "candidates": [
-                  {
-                    "from": {"meta": "og:image"},
-                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
-                    "as": "image"
-                  }
-                ]
-              }
-            ],
-            "when": {"missingAny": ["metaName", "image"]}
+            "fields": \(googlePlacePageFields),
+            "when": {"missingAny": ["metaName", "address", "image"]},
+            "skipOnStatus": [429]
           }
         ]
       },
       "fields": [
+        { "name": "sharedName", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "sharedName" }] },
         {"name": "externalId", "candidates": [{"from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"from": {"urlQuery": "ftid"}}]},
         {"name": "title", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "name"}, {"from": {"paste": "label"}}]},
         {"name": "locality", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "locality"}]},
@@ -284,11 +319,11 @@ let starterTravelMapsJSON = """
         },
         {
           "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
-          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo", "address", "image"]}
         },
         {
           "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
-          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo", "metaName", "address", "image"], "textIfPresent": {"placeCountryCode": "US"}}
         }
       ]
     },
@@ -305,73 +340,22 @@ let starterTravelMapsJSON = """
             "mode": "http",
             "ua": "crawler",
             "url": "{origin}",
-            "fields": [
-              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
-              {
-                "name": "metaName",
-                "candidates": [
-                  {
-                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
-                    "select": "label",
-                    "pipe": [{"split": ","}, "first", "trim"]
-                  }
-                ]
-              },
-              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
-              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
-              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
-              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
-              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
-              {
-                "name": "image",
-                "candidates": [
-                  {
-                    "from": {"meta": "og:image"},
-                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
-                    "as": "image"
-                  }
-                ]
-              }
-            ]
+            "fields": \(googlePlacePageFields)
           },
           {
             "mode": "dom",
             "ua": "desktopSafari",
             "url": "{origin}",
-            "fields": [
-              {"name": "metaNameRaw", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "name"}]},
-              {
-                "name": "metaName",
-                "candidates": [
-                  {
-                    "from": {"native": "place.littleEndianLabel@1", "input": {"label": "$field.metaNameRaw"}},
-                    "select": "label",
-                    "pipe": [{"split": ","}, "first", "trim"]
-                  }
-                ]
-              },
-              {"name": "address", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "address"}]},
-              {"name": "locality", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "locality"}]},
-              {"name": "placeType", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "type"}]},
-              {"name": "category", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "category"}]},
-              {"name": "rating", "candidates": [{"from": {"native": "maps.classifyMetaSegments@1"}, "select": "rating"}]},
-              {
-                "name": "image",
-                "candidates": [
-                  {
-                    "from": {"meta": "og:image"},
-                    "pipe": ["resolveURL", {"regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""]}],
-                    "as": "image"
-                  }
-                ]
-              }
-            ],
-            "when": {"missingAny": ["metaName", "image"]},
-            "settle": {"signals": ["og:title"], "maxPolls": 3, "pollSeconds": 1}
+            "fields": \(googlePlacePageFields),
+            "when": {"missingAny": ["metaName", "address", "image"]},
+            "skipOnStatus": [429],
+            "regions": ["mapHeading", "mapAddress", "mapPhoto"],
+            "settle": {"signals": ["[role=main] [data-item-id=address]", "[role=main] [jsaction*='pane.heroHeaderImage'] img"], "maxPolls": 8, "pollSeconds": 1}
           }
         ]
       },
       "fields": [
+        { "name": "sharedName", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "sharedName" }] },
         {"name": "externalId", "candidates": [{"from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"from": {"urlQuery": "ftid"}}]},
         {"name": "title", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "name"}, {"from": {"paste": "label"}}]},
         {"name": "urlLocality", "candidates": [{"from": {"native": "maps.splitPlaceLabel@1"}, "select": "locality"}]},
@@ -477,6 +461,25 @@ let starterTravelMapsJSON = """
           ]
         },
         {
+          "name": "placeCountryCode",
+          "candidates": [
+            {
+              "from": {
+                "native": "place.mapKitLookup@2",
+                "input": {
+                  "name": "$field.title",
+                  "locality": "$field.urlLocality?",
+                  "urlLat": "$field.pinLat?",
+                  "urlLng": "$field.pinLng?",
+                  "viewportLat": "$field.viewportLat?",
+                  "viewportLng": "$field.viewportLng?"
+                }
+              },
+              "select": "countryCode"
+            }
+          ]
+        },
+        {
           "name": "geoOrigin",
           "candidates": [
             {
@@ -495,9 +498,13 @@ let starterTravelMapsJSON = """
             }
           ]
         },
+        { "name": "mapKitName", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
+            "name": "$field.title", "locality": "$field.urlLocality?",
+            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
+          } }, "select": "anchoredName" }] },
         {"name": "viewport", "candidates": [{"from": {"native": "maps.pinCoordinate@1"}, "select": "viewportGeo"}]}
       ],
-      "label": ["metaName", "title"],
+      "label": ["metaName", "mapKitName", "title"],
       "identities": [{"ns": "gmaps.feature", "from": {"urlRegex": "!1s(0x[0-9a-f]+:0x[0-9a-f]+)"}}, {"ns": "gmaps.feature", "from": {"urlQuery": "ftid"}}],
       "requires": [
         "native:maps.pinCoordinate@1",
@@ -513,11 +520,11 @@ let starterTravelMapsJSON = """
         },
         {
           "input": "https://www.google.co.jp/maps/place/Tokyo+Tower/@35.6585805,139.7454329,17z/data=!8m2!3d35.6585805!4d139.7454329",
-          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo", "address", "image"]}
         },
         {
           "input": "https://www.google.com/maps/place/Golden+Gate+Bridge/@37.8199286,-122.4782551,17z/data=!8m2!3d37.8199286!4d-122.4782551",
-          "expect": {"kind": "place", "nonEmpty": ["title", "geo"]}
+          "expect": {"kind": "place", "nonEmpty": ["title", "geo", "metaName", "address", "image"], "textIfPresent": {"placeCountryCode": "US"}}
         }
       ]
     },
@@ -530,10 +537,12 @@ let starterTravelMapsJSON = """
       "fetch": { "mode": "composite", "steps": [
         { "mode": "none" },
         { "mode": "dom", "ua": "desktopSafari", "when": { "missingAny": ["geo", "image"] },
-          "settle": { "signals": ["h1", "og:title"], "pollSeconds": 1, "maxPolls": 20 },
+          "regions": ["mapHeading", "mapAddress", "mapPhoto"],
+          "settle": { "signals": ["[role=main] [data-item-id=address]", "[role=main] [jsaction*='pane.heroHeaderImage'] img"], "pollSeconds": 1, "maxPolls": 20 },
           "captureCanonical": { "until": { "urlRegex": "/maps/place/.*!3d-?[0-9.]+!4d-?[0-9.]+" }, "maxPolls": 20 } }
       ]},
       "fields": [
+        { "name": "sharedName", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "sharedName" }] },
         { "name": "externalId", "candidates": [{ "from": { "urlQuery": "ftid" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
@@ -542,7 +551,7 @@ let starterTravelMapsJSON = """
         { "name": "geo", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" }] },
         { "name": "viewport", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" }] }
       ],
-      "label": ["title", "metaName"],
+      "label": ["metaName", "title"],
       "identities": [{ "ns": "gmaps.feature", "from": { "urlQuery": "ftid" } }],
       "requires": ["native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1", "native:maps.classifyMetaSegments@1", "native:place.littleEndianLabel@1"],
       "examples": [
@@ -578,10 +587,11 @@ let starterTravelMapsJSON = """
       "id": "applemaps.place",
       "title": "Apple Maps",
       "kind": "place",
-      "match": { "host": ["maps.apple.com", "maps.apple"], "path": "/**", "priority": 90 },
-      "fetch": { "mode": "none" },
+      "match": { "host": ["maps.apple.com", "maps.apple.com.cn", "maps.apple"], "path": "/**", "priority": 90 },
+      "fetch": \(applePlacePageFetch(mapKit: false)),
       "fields": [
-        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
+        { "name": "address", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "address" }] },
+        { "name": "sharedName", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "sharedName" }] },
         { "name": "externalId", "candidates": [{ "from": { "urlQuery": "place-id" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
@@ -589,76 +599,93 @@ let starterTravelMapsJSON = """
         ]},
         { "name": "locality", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "locality" }] },
         { "name": "geo", "candidates": [
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" },
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" }
+          { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" }
         ]}
       ],
-      "label": ["title"],
+      "label": ["metaName", "title"],
       "identities": [{ "ns": "applemaps.place", "from": { "urlQuery": "place-id" } }],
-      "requires": ["native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1"],
+      "requires": ["native:maps.applePage@1", "native:jsonld.bestPlaceNode@1", "native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1"],
       "examples": [
-        { "input": "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454", "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
+        { "input": "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454", "expect": { "kind": "place", "nonEmpty": ["title", "geo"], "textIfPresent": { "placeCountryCode": "JP" } } },
         { "input": "https://maps.apple.com/?q=Jenny+Lake,+Wyoming&sll=43.75,-110.72", "expect": { "kind": "place", "nonEmpty": ["title", "locality"] } },
+        { "input": "https://maps.apple.com/place?place-id=H2710I3F968D54C2DBE", "expect": { "kind": "place", "nonEmpty": ["metaName", "address", "geo"] } },
         { "input": "https://maps.apple.com/?q=48.8584,2.2945", "expect": { "kind": "place", "nonEmpty": ["geo"] } },
-        { "input": "https://maps.apple.com/?q=Golden+Gate+Bridge", "expect": { "kind": "place", "nonEmpty": ["title"] } }
+        { "input": "https://maps.apple.com/?q=Golden+Gate+Bridge", "expect": { "kind": "place", "nonEmpty": ["title"], "textIfPresent": { "placeCountryCode": "US" } } }
       ]
     },
     {
       "id": "applemaps.place.mapkit",
       "title": "Apple Maps",
       "kind": "place",
-      "match": { "host": ["maps.apple.com"], "path": "/**", "priority": 100 },
-      "fetch": { "mode": "none" },
+      "match": { "host": ["maps.apple.com", "maps.apple.com.cn"], "path": "/**", "priority": 100 },
+      "fetch": \(applePlacePageFetch(mapKit: true)),
       "fields": [
-        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
+        { "name": "urlAddress", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "address" }] },
+        { "name": "sharedName", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "sharedName" }] },
         { "name": "externalId", "candidates": [{ "from": { "urlQuery": "place-id" } }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
           { "from": { "paste": "label" } }
         ]},
         { "name": "urlLocality", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "locality" }] },
+        { "name": "anchorHint", "candidates": [{ "from": { "field": "urlAddress" } }, { "from": { "field": "urlLocality" } }] },
+        { "name": "viewportLat", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLat" }] },
+        { "name": "viewportLng", "candidates": [{ "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLng" }] },
         { "name": "pinLat", "candidates": [
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "lat" },
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLat" }
+          { "from": { "native": "maps.pinCoordinate@1" }, "select": "lat" }
         ]},
         { "name": "pinLng", "candidates": [
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "lng" },
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportLng" }
+          { "from": { "native": "maps.pinCoordinate@1" }, "select": "lng" }
         ]},
         { "name": "locality", "candidates": [
           { "from": { "field": "urlLocality" } },
           { "from": { "native": "place.mapKitLookup@2", "input": {
-              "name": "$field.title", "locality": "$field.urlLocality?",
+              "name": "$field.title", "locality": "$field.anchorHint?",
               "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
             } }, "select": "locality" }
         ]},
-        { "name": "address", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
+        { "name": "mapKitName", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
+            "name": "$field.title", "locality": "$field.anchorHint?",
+            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
+          } }, "select": "anchoredName" }] },
+        { "name": "placeCountryCode", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
+            "name": "$field.title", "locality": "$field.anchorHint?",
+            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
+          } }, "select": "countryCode" }] },
+        { "name": "mapKitPlaceID", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
+            "name": "$field.title", "locality": "$field.anchorHint?",
+            "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
+          } }, "select": "placeID" }] },
+        { "name": "address", "candidates": [
+          { "from": { "field": "urlAddress" } },
+          { "from": { "native": "place.mapKitLookup@2", "input": {
+            "name": "$field.title", "locality": "$field.anchorHint?",
             "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
           } }, "select": "address" }] },
         { "name": "phone", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
+            "name": "$field.title", "locality": "$field.anchorHint?",
             "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
           } }, "select": "phone" }] },
         { "name": "poiCategory", "candidates": [{ "from": { "native": "place.mapKitLookup@2", "input": {
-            "name": "$field.title", "locality": "$field.urlLocality?",
+            "name": "$field.title", "locality": "$field.anchorHint?",
             "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
           } }, "select": "category" }] },
         { "name": "geo", "candidates": [
           { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" },
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" },
           { "from": { "native": "place.mapKitLookup@2", "input": {
-              "name": "$field.title", "locality": "$field.urlLocality?",
+              "name": "$field.title", "locality": "$field.anchorHint?",
               "urlLat": "$field.pinLat?", "urlLng": "$field.pinLng?", "viewportLat": "$field.viewportLat?", "viewportLng": "$field.viewportLng?"
             } }, "select": "geo" }
         ]}
       ],
-      "label": ["title"],
+      "label": ["metaName", "mapKitName", "title"],
       "identities": [{ "ns": "applemaps.place", "from": { "urlQuery": "place-id" } }],
-      "requires": ["native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1", "native:place.mapKitLookup@2"],
+      "requires": ["native:maps.applePage@1", "native:jsonld.bestPlaceNode@1", "native:maps.pinCoordinate@1", "native:maps.splitPlaceLabel@1", "native:place.mapKitLookup@2"],
       "examples": [
-        { "input": "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454", "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } },
-        { "input": "https://maps.apple.com/?q=Golden+Gate+Bridge&sll=37.8199,-122.4783", "expect": { "kind": "place", "nonEmpty": ["title", "geo"] } }
+        { "input": "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454",
+          "expect": { "kind": "place", "nonEmpty": ["title", "geo", "locality", "placeCountryCode"], "textIfPresent": { "placeCountryCode": "JP" } } },
+        { "input": "https://maps.apple.com/place?place-id=H2710I3F968D54C2DBE", "expect": { "kind": "place", "nonEmpty": ["metaName", "address", "geo"] } },
+        { "input": "https://maps.apple.com/?q=Golden+Gate+Bridge&sll=37.8199,-122.4783", "expect": { "kind": "place", "nonEmpty": ["title"], "textIfPresent": { "placeCountryCode": "US" } } }
       ]
     },
     {
@@ -668,15 +695,14 @@ let starterTravelMapsJSON = """
       "match": { "scheme": ["maps"], "priority": 100 },
       "fetch": { "mode": "none" },
       "fields": [
-        { "name": "address", "candidates": [{ "from": { "urlQuery": "address" } }] },
+        { "name": "address", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "address" }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
           { "from": { "paste": "label" } }
         ]},
         { "name": "locality", "candidates": [{ "from": { "native": "maps.splitPlaceLabel@1" }, "select": "locality" }] },
         { "name": "geo", "candidates": [
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" },
-          { "from": { "native": "maps.pinCoordinate@1" }, "select": "viewportGeo" }
+          { "from": { "native": "maps.pinCoordinate@1" }, "select": "geo" }
         ]}
       ],
       "label": ["title"],
@@ -697,18 +723,24 @@ let starterTrailsAndFlightsJSON = """
       "canonicalize": { "strip": ["*"] },
       "use": ["trailStats", "ogCore", "placeNode"],
       "fetch": { "mode": "composite", "steps": [
+        { "mode": "none" },
         { "mode": "http", "ua": "crawler" },
-        { "mode": "dom", "ua": "desktopSafari", "settle": { "signals": ["h1", "jsonld", "og:title"] }, "regions": ["h1", "header", "body"], "when": "trailThin" }
+        { "mode": "dom", "ua": "desktopSafari", "skipOnStatus": [403, 429],
+          "settle": { "signals": ["h1:not(:empty)"], "maxPolls": 8 }, "regions": ["h1", "header", "body"], "when": "trailThin" }
       ]},
       "fields": [
         { "name": "externalId", "candidates": [{ "from": { "urlParam": "slug" } }] },
         { "name": "title", "candidates": [
+          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
           { "from": { "jsonld": "TouristAttraction.name" } },
           { "from": { "meta": "og:title" }, "pipe": [{ "regexReplace": ["^(.*?)(?: [|] | - ).*$", "$1"] }, "trim"] },
           { "from": { "paste": "label" } },
           { "from": { "urlParam": "slug" }, "pipe": ["slugToTitle"] }
         ]},
-        { "name": "rating", "candidates": [{ "from": { "jsonld": "TouristAttraction.aggregateRating.ratingValue" }, "as": "rating" }] },
+        { "name": "rating", "candidates": [
+          { "from": { "jsonld": "TouristAttraction.aggregateRating.ratingValue" }, "as": "rating" },
+          { "from": { "native": "trail.statsFromText@3", "input": { "text": "$paste.text?" } }, "select": "rating" }
+        ]},
         { "name": "locality", "candidates": [
           { "from": { "native": "trail.locality@1", "input": { "region": "$param.region", "country": "$param.country" } }, "select": "locality" }
         ]}
@@ -717,11 +749,12 @@ let starterTrailsAndFlightsJSON = """
       "identities": [{ "ns": "alltrails.trail", "from": { "urlParam": "slug" } }],
       "requires": ["native:trail.statsFromText@3", "native:trail.locality@1", "native:jsonld.bestPlaceNode@1"],
       "examples": [
-        { "input": "https://www.alltrails.com/trail/us/california/half-dome-via-the-john-muir-trail-jmt", "expect": { "kind": "trail", "nonEmpty": ["title", "locality"] } },
+        { "input": "https://www.alltrails.com/trail/us/california/half-dome-via-the-john-muir-trail-jmt",
+          "expect": { "kind": "trail", "nonEmpty": ["title", "locality", "distance", "difficulty", "duration", "rating"] } },
         { "input": "https://www.alltrails.com/trail/us/california/la-jolla-beach-trail?p=-1&utm_medium=trail_share&utm_source=alltrails_virality",
-          "expect": { "kind": "trail", "nonEmpty": ["title"] } },
+          "expect": { "kind": "trail", "nonEmpty": ["title", "distance", "difficulty", "duration", "rating"] } },
         { "input": "https://www.alltrails.com/trail/portugal/lisboa--6/praia-da-ursa-cabo-da-roca?p=-1&u=i&utm_medium=trail_share&utm_source=alltrails_virality",
-          "expect": { "kind": "trail", "nonEmpty": ["title"] } }
+          "expect": { "kind": "trail", "nonEmpty": ["title", "locality", "distance", "difficulty", "duration", "rating"] } }
       ]
     },
     {
@@ -904,16 +937,19 @@ let starterLodgingToursJSON = """
       "fetch": { "mode": "none" },
       "fields": [
         { "name": "title", "candidates": [{ "from": { "paste": "label" } }] },
-        { "name": "externalId", "candidates": [{ "from": { "urlRegex": "/p?([0-9]{6,})" } }] },
+        { "name": "externalId", "candidates": [{ "from": { "urlRegex": "\(vrboPropertyPath)" } }] },
+        { "name": "listingReference", "candidates": [
+          { "from": { "field": "externalId" }, "pipe": [{ "regexReplace": ["^([0-9]+)$", "Vrbo #$1"] }] }
+        ]},
         { "name": "lodgingType", "candidates": [{ "from": { "const": "rental" } }] }
       ],
-      "label": ["title"],
-      "identities": [{ "ns": "vrbo.property", "from": { "urlRegex": "/p?([0-9]{6,})" } }],
+      "label": ["title", "listingReference"],
+      "identities": [{ "ns": "vrbo.property", "from": { "urlRegex": "\(vrboPropertyPath)" } }],
       "examples": [
-        { "input": "https://www.vrbo.com/2716034", "expect": { "kind": "lodging", "nonEmpty": ["externalId"] } },
-        { "input": "https://www.vrbo.com/en-ca/p3081098vb", "expect": { "kind": "lodging", "nonEmpty": ["externalId"] } },
-        { "input": "https://www.vrbo.com/8360330ha", "expect": { "kind": "lodging", "nonEmpty": ["externalId"] } },
-        { "input": "https://www.vrbo.com/705146", "expect": { "kind": "lodging", "nonEmpty": ["externalId"] } }
+        { "input": "https://www.vrbo.com/2716034", "expect": { "kind": "lodging", "nonEmpty": ["externalId", "listingReference"] } },
+        { "input": "https://www.vrbo.com/en-ca/p3081098vb", "expect": { "kind": "lodging", "nonEmpty": ["externalId", "listingReference"] } },
+        { "input": "https://www.vrbo.com/8360330ha", "expect": { "kind": "lodging", "nonEmpty": ["externalId", "listingReference"] } },
+        { "input": "https://www.vrbo.com/705146", "expect": { "kind": "lodging", "nonEmpty": ["externalId", "listingReference"] } }
       ]
     },
     {
@@ -921,20 +957,46 @@ let starterLodgingToursJSON = """
       "title": "Agoda",
       "kind": "lodging",
       "match": { "brand": ["agoda"], "path": "/**", "priority": 100 },
-      "use": ["lodgingDates", "placePage", "placeNode"],
+      "use": ["lodgingDates", "placeNode"],
+      "fetch": { "mode": "composite", "steps": [
+        { "mode": "none" },
+        { "mode": "http", "ua": "desktopSafari" },
+        { "mode": "dom", "ua": "mobileSafari",
+          "when": { "pathRegex": "/hotel/", "missingAny": ["placeName", "image", "address"] }, "skipOnStatus": [403, 429],
+          "settle": { "signals": ["[data-selenium='hotel-address']", "[data-element-name='hotel-address']", "img[src*='agoda.net/hotelImages/']"], "maxPolls": 10 },
+          "regions": ["h1", "hotelAddress", "hotelPhoto"] }
+      ]},
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
+        \(bookingPageFields),
+        { "name": "address", "candidates": [
+          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "address" },
+          { "from": { "native": "travel.bookingPage@1" }, "select": "address" }
+        ]},
+        { "name": "propertyId", "candidates": [{ "from": { "native": "travel.bookingPage@1" }, "select": "propertyId" }] },
+        { "name": "hotelStars", "candidates": [
+          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "hotelStars" },
+          { "from": { "native": "travel.bookingPage@1" }, "select": "hotelStars" }
+        ]},
+        { "name": "locality", "candidates": [{ "from": { "native": "travel.bookingPage@1" }, "select": "locality" }] },
+        { "name": "placeCountryCode", "candidates": [
+          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "placeCountryCode" },
+          { "from": { "native": "travel.bookingPage@1" }, "select": "country" }
+        ]},
         { "name": "title", "candidates": [
-          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+          { "from": { "field": "placeName" } },
           { "from": { "paste": "label" } },
-          { "from": { "urlRegex": "^[^?#]*/((?![a-z]{2}(?:-[a-z]{2})?/)[^/?#]+)/hotel(?:/|$)" }, "pipe": ["slugToTitle"] }
+          { "from": { "urlRegex": "^[^?#]*/((?![a-z]{2}(?:-[a-z]{2})?/)[^/?#]+)/hotel(?:/|$)" },
+            "pipe": [{ "regexReplace": ["-h[0-9]+$", ""] }, "slugToTitle"] }
         ]},
         { "name": "lodgingType", "candidates": [{ "from": { "const": "hotel" } }] }
       ],
       "label": ["title"],
       "examples": [
-        { "input": "https://www.agoda.com/hotel-zephyr/hotel/san-francisco-ca-us.html", "expect": { "kind": "lodging", "nonEmpty": ["title"] } },
+        { "input": "https://www.agoda.com/hotel-zephyr/hotel/san-francisco-ca-us.html",
+          "expect": { "kind": "lodging", "nonEmpty": ["title", "locality", "propertyId"], "textIfPresent": { "placeCountryCode": "US" }, "absent": ["checkIn", "checkOut"] } },
         { "input": "https://www.agoda.com/the-okura-tokyo/hotel/tokyo-jp.html?checkIn=2026-09-12&los=2",
-          "expect": { "kind": "lodging", "nonEmpty": ["title", "checkIn"] } }
+          "expect": { "kind": "lodging", "nonEmpty": ["title", "propertyId", "checkIn", "checkOut"] } }
       ]
     },
     {
@@ -942,11 +1004,14 @@ let starterLodgingToursJSON = """
       "title": "Expedia",
       "kind": "lodging",
       "match": { "brand": ["expedia"], "path": "/**", "priority": 100 },
-      "use": ["lodgingDates", "placePage", "placeNode"],
+      "use": ["lodgingDates", "placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
+        \(bookingPageFields),
         { "name": "externalId", "candidates": [{ "from": { "urlRegex": "^[^?#]*\\\\.h([0-9]+)" } }] },
         { "name": "title", "candidates": [
-          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+          { "from": { "field": "placeName" } },
           { "from": { "paste": "label" } },
           { "from": { "urlRegex": "^[^?#]*/(?:[^/?#]*-[Hh]otels-)?([^/?#.]+)\\\\.h[0-9]+" }, "pipe": ["slugToTitle"] }
         ]},
@@ -960,8 +1025,8 @@ let starterLodgingToursJSON = """
       "identities": [{ "ns": "expedia.hotel", "from": { "urlRegex": "^[^?#]*\\\\.h([0-9]+)" } }],
       "examples": [
         { "input": "https://www.expedia.com/Jackson-Hole-Hotels-Cowboy-Village-Resort.h894154.Hotel-Information",
-          "expect": { "kind": "lodging", "nonEmpty": ["title"] } },
-        { "input": "https://www.expedia.co.uk/London-Hotels-The-Savoy.h11689.Hotel-Information", "expect": { "kind": "lodging", "nonEmpty": ["title"] } }
+          "expect": { "kind": "lodging", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.expedia.co.uk/London-Hotels-The-Savoy.h27158.Hotel-Information", "expect": { "kind": "lodging", "nonEmpty": ["title", "externalId", "placeName"] } }
       ]
     },
     {
@@ -969,9 +1034,18 @@ let starterLodgingToursJSON = """
       "title": "Hostelworld",
       "kind": "lodging",
       "match": { "brand": ["hostelworld"], "path": "/**", "priority": 100 },
-      "use": ["lodgingDates", "placePage", "placeNode", "ogCore"],
+      "use": ["lodgingDates", "placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
-        { "name": "title", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" }, { "from": { "paste": "label" } }] },
+        \(bookingPageFields),
+        { "name": "title", "candidates": [
+          { "from": { "field": "placeName" } },
+          { "from": { "native": "travel.bookingPage@1" }, "select": "listingTitle" },
+          { "from": { "paste": "label" } },
+          { "from": { "urlRegex": "^[^?#]*/hostels/p/[0-9]+/([^/?#]+)" }, "pipe": ["decodePercent", "slugToTitle"] },
+          { "from": { "urlRegex": "^[^?#]*/hosteldetails[.]php/([^/?#]+)/[^/?#]+/[0-9]+" }, "pipe": ["decodePercent", "slugToTitle"] }
+        ]},
         { "name": "externalId", "candidates": [
           { "from": { "urlRegex": "/hostels/p/([0-9]+)/" } },
           { "from": { "urlRegex": "/hosteldetails\\\\.php/[^/]+/[^/]+/([0-9]+)" } }
@@ -987,11 +1061,12 @@ let starterLodgingToursJSON = """
       ],
       "examples": [
         { "input": "https://www.hostelworld.com/hostels/p/265063/generator-amsterdam/",
-          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title"] } },
+          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title"], "absent": ["checkIn", "checkOut"] } },
         { "input": "https://www.hostelworld.com/hostels/p/48034/generator-copenhagen/",
-          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title"] } },
+          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title"], "absent": ["checkIn", "checkOut"] } },
         { "input": "https://www.hostelworld.com/pwa/hosteldetails.php/Colonnato-di-San-Pietro-B-B/Rome/3552",
-          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title"] } },
+          "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "externalId", "title", "address", "image"],
+            "textIfPresent": { "title": "Colonnato di San Pietro B & B" }, "absent": ["checkIn", "checkOut"] } },
         { "input": "https://www.hostelworld.com/hostels/europe/italy/rome/", "expect": { "kind": "lodging", "nonEmpty": ["lodgingType", "title"] } }
       ]
     },
@@ -1000,23 +1075,26 @@ let starterLodgingToursJSON = """
       "title": "Hotels.com",
       "kind": "lodging",
       "match": { "host": ["hotels.com"], "path": "/**", "priority": 100 },
-      "use": ["lodgingDates", "placePage", "placeNode"],
+      "use": ["lodgingDates", "placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
+        \(bookingPageFields),
         { "name": "externalId", "candidates": [{ "from": { "urlRegex": "^[^?#]*/ho([0-9]+)(?:[/?#]|$)" } }] },
         { "name": "title", "candidates": [
-          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+          { "from": { "field": "placeName" } },
           { "from": { "paste": "label" } },
-          { "from": { "urlRegex": "^[^?#]*/ho[0-9]+/([^/?#]+)(?:[/?#]|$)" }, "pipe": ["slugToTitle"] }
+          { "from": { "native": "travel.bookingPage@1" }, "select": "hotelSlug", "pipe": ["slugToTitle"] }
         ]},
         { "name": "lodgingType", "candidates": [{ "from": { "const": "hotel" } }] }
       ],
       "label": ["title"],
       "identities": [{ "ns": "hotels.hotel", "from": { "urlRegex": "^[^?#]*/ho([0-9]+)(?:[/?#]|$)" } }],
       "examples": [
-        { "input": "https://www.hotels.com/ho276485/hotel-zephyr-san-francisco-san-francisco-united-states-of-america/",
-          "expect": { "kind": "lodging", "nonEmpty": ["externalId", "title", "lodgingType"] } },
-        { "input": "https://www.hotels.com/ho343799/the-savoy-london-united-kingdom/",
-          "expect": { "kind": "lodging", "nonEmpty": ["externalId", "title", "lodgingType"] } }
+        { "input": "https://www.hotels.com/ho491384/hotel-zephyr-san-francisco-san-francisco-united-states-of-america/",
+          "expect": { "kind": "lodging", "nonEmpty": ["externalId", "title", "lodgingType", "placeName"], "textIfPresent": { "placeName": "Hotel Zephyr San Francisco" } } },
+        { "input": "https://uk.hotels.com/ho172847/the-savoy-london-united-kingdom/",
+          "expect": { "kind": "lodging", "nonEmpty": ["externalId", "title", "lodgingType", "placeName"], "textIfPresent": { "placeName": "The Savoy" } } }
       ]
     },
     {
@@ -1055,11 +1133,14 @@ let starterLodgingToursJSON = """
       "title": "Yelp",
       "kind": "food",
       "match": { "host": ["yelp.com"], "path": ["/biz/:slug", "/**"], "priority": 100 },
-      "use": ["placePage", "placeNode"],
+      "use": ["placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
+        \(bookingPageFields),
         { "name": "externalId", "candidates": [{ "from": { "urlParam": "slug" } }] },
         { "name": "title", "candidates": [
-          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+          { "from": { "field": "placeName" } },
           { "from": { "paste": "label" } },
           { "from": { "urlParam": "slug" }, "pipe": [{ "regexReplace": ["-[0-9]+$", ""] }, "slugToTitle"] }
         ]}
@@ -1067,11 +1148,11 @@ let starterLodgingToursJSON = """
       "label": ["title"],
       "identities": [{ "ns": "yelp.business", "from": { "urlParam": "slug" } }],
       "examples": [
-        { "input": "https://www.yelp.com/biz/gary-danko-san-francisco", "expect": { "kind": "food", "nonEmpty": ["title"] } },
-        { "input": "https://www.yelp.com/biz/ippudo-ny-new-york-4", "expect": { "kind": "food", "nonEmpty": ["title"] } },
-        { "input": "https://www.yelp.com/biz/tartine-bakery-san-francisco?osq=breakfast", "expect": { "kind": "food", "nonEmpty": ["title"] } },
-        { "input": "https://www.yelp.com/biz/franklin-barbecue-austin", "expect": { "kind": "food", "nonEmpty": ["title"] } },
-        { "input": "https://www.yelp.com/biz/katzs-delicatessen-new-york", "expect": { "kind": "food", "nonEmpty": ["title"] } }
+        { "input": "https://www.yelp.com/biz/gary-danko-san-francisco", "expect": { "kind": "food", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.yelp.com/biz/ippudo-ny-new-york-4", "expect": { "kind": "food", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.yelp.com/biz/tartine-bakery-san-francisco?osq=breakfast", "expect": { "kind": "food", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.yelp.com/biz/franklin-barbecue-austin", "expect": { "kind": "food", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.yelp.com/biz/katzs-delicatessen-new-york", "expect": { "kind": "food", "nonEmpty": ["title", "externalId", "placeName"] } }
       ]
     },
     {
@@ -1095,7 +1176,7 @@ let starterLodgingToursJSON = """
         { "input": "https://www.getyourguide.com/rome-l33/rome-colosseum-roman-forum-and-palatine-hill-guided-tour-t84141/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
         { "input": "https://www.getyourguide.com/kyoto-l96826/kyoto-full-day-unesco-and-historical-sites-tour-t137921/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
         { "input": "https://www.getyourguide.com/new-york-l59/statue-of-liberty-and-ellis-island-4-hour-guided-tour-t53542/",
-          "expect": { "kind": "activity", "nonEmpty": ["title"] } }
+          "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } }
       ]
     },
     {
@@ -1127,23 +1208,26 @@ let starterLodgingToursJSON = """
       "title": "Klook",
       "kind": "activity",
       "match": { "host": ["klook.com"], "path": "/**", "priority": 100 },
-      "use": ["placePage", "placeNode"],
+      "use": ["placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
-        { "name": "externalId", "candidates": [{ "from": { "urlRegex": "^[^?#]*/activity/([0-9]+)-" } }] },
+        \(bookingPageFields),
+        { "name": "externalId", "candidates": [{ "from": { "urlRegex": "^[^?#]*/activity/([0-9]+)(?:-|/?(?:[?#]|$))" } }] },
         { "name": "title", "candidates": [
-          { "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" },
+          { "from": { "field": "placeName" } },
           { "from": { "paste": "label" } },
-          { "from": { "urlRegex": "^[^?#]*/activity/(?:[0-9]+-)?([^/?#]+)" }, "pipe": ["slugToTitle"] }
+          { "from": { "urlRegex": "^[^?#]*/activity/(?:[0-9]+-)?+(?![0-9]+(?:[/?#]|$))([^/?#]+)" }, "pipe": ["slugToTitle"] }
         ]}
       ],
       "label": ["title"],
-      "identities": [{ "ns": "klook.activity", "from": { "urlRegex": "^[^?#]*/activity/([0-9]+)-" } }],
+      "identities": [{ "ns": "klook.activity", "from": { "urlRegex": "^[^?#]*/activity/([0-9]+)(?:-|/?(?:[?#]|$))" } }],
       "examples": [
-        { "input": "https://www.klook.com/activity/2680-klook-pass-bangkok/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
-        { "input": "https://www.klook.com/en-US/activity/71377-universal-studios-singapore/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
-        { "input": "https://www.klook.com/activity/113-ngong-ping-360-cable-car-hong-kong/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
-        { "input": "https://www.klook.com/activity/1734-tokyo-disneyland-ticket/", "expect": { "kind": "activity", "nonEmpty": ["title"] } },
-        { "input": "https://www.klook.com/zh-CN/activity/2115-taipei-101-observatory/", "expect": { "kind": "activity", "nonEmpty": ["title"] } }
+        { "input": "https://www.klook.com/en-US/activity/221341-klook-pass-bangkok-pattaya/", "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.klook.com/activity/117-universal-studios-singapore/", "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.klook.com/activity/45-ngong-ping-360-hong-kong/", "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.klook.com/activity/695-tokyo-disney-resort-1-day-pass-tokyo/", "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } },
+        { "input": "https://www.klook.com/zh-CN/activity/1659-taipei-101-taipei/", "expect": { "kind": "activity", "nonEmpty": ["title", "externalId", "placeName"] } }
       ]
     },
 {
@@ -1163,6 +1247,18 @@ let starterLodgingToursJSON = """
     "ogCore"
   ],
   "fields": [
+    {
+      "name": "originalPlaceName",
+      "candidates": [
+        {
+          "from": {
+            "after": "display-name",
+            "textRegex": "(?s)^.{0,450}?</h2>\\\\s*<span class=['\\\\x22]alias['\\\\x22]>[（(](?=[^()（）<]{0,150}[ぁ-ヿ一-鿿])([^()（）<]{1,150})[）)]</span>"
+          },
+          "pipe": ["decodeEntities", "trim"]
+        }
+      ]
+    },
     {
       "name": "title",
       "candidates": [
@@ -1221,7 +1317,7 @@ let starterLodgingToursJSON = """
       "expect": {
         "kind": "food",
         "nonEmpty": [
-          "title"
+          "title", "placeName"
         ]
       }
     },
@@ -1230,7 +1326,7 @@ let starterLodgingToursJSON = """
       "expect": {
         "kind": "food",
         "nonEmpty": [
-          "title"
+          "title", "placeName"
         ]
       }
     }
@@ -1280,21 +1376,29 @@ let starterLodgingToursJSON = """
       "id": "dining.reservations",
       "title": "Restaurant reservations",
       "kind": "food",
-      "match": { "brand": ["opentable", "thefork", "tabelog"], "host": ["resy.com"], "path": "/**", "priority": 100 },
-      "use": ["placePage", "placeNode", "ogCore"],
+      "match": { "brand": ["opentable", "thefork"], "host": ["resy.com"], "path": "/**", "priority": 100 },
+      "use": ["placeNode"],
+      "fetch": \(bookingPageFetch),
+      "requires": ["native:travel.bookingPage@1"],
       "fields": [
-        { "name": "title", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" }, { "from": { "paste": "label" } }] },
+        \(bookingPageFields),
+        { "name": "title", "candidates": [
+          { "from": { "field": "placeName" } },
+          { "from": { "paste": "label" } },
+          { "from": { "urlRegex": "^https?://(?:[^/?.]+[.])*resy[.]com/cities/[^/?#]+/venues/([^/?#]+)" }, "pipe": ["decodePercent", "slugToTitle"] },
+          { "from": { "urlRegex": "^[^?#]*/r/([^/?#]+)" }, "pipe": ["decodePercent", "slugToTitle"] }
+        ]},
         { "name": "brand", "candidates": [
           { "from": { "urlRegex": "^https?://(?:[^/@?#]*@)?(?:[^/@?#.]*[.])*?opentable[.]" }, "pipe": [{ "regexReplace": ["^.*$", "OpenTable"] }] },
           { "from": { "urlRegex": "^https?://(?:[^/@?#]*@)?(?:[^/@?#.]*[.])*?thefork[.]" }, "pipe": [{ "regexReplace": ["^.*$", "TheFork"] }] },
-          { "from": { "urlRegex": "^https?://(?:[^/@?#]*@)?(?:[^/@?#.]*[.])*?tabelog[.]" }, "pipe": [{ "regexReplace": ["^.*$", "Tabelog"] }] },
           { "from": { "urlRegex": "^https?://(?:[^/@?#]*@)?(?:[^/@?#.]*[.])*?resy[.]com" }, "pipe": [{ "regexReplace": ["^.*$", "Resy"] }] }
         ]}
       ],
       "label": ["title"],
       "examples": [
         { "input": "https://www.opentable.com/r/benu-san-francisco", "expect": { "kind": "food", "nonEmpty": ["title", "brand"] } },
-        { "input": "https://tabelog.com/en/tokyo/A1301/A130101/13002251/", "expect": { "kind": "food", "nonEmpty": ["title", "brand"] } }
+        { "input": "https://resy.com/cities/new-york-ny/venues/4-charles-prime-rib",
+          "expect": { "kind": "food", "nonEmpty": ["title", "brand", "placeName"], "textIfPresent": { "title": "4 Charles Prime Rib" } } }
       ]
     },
     {

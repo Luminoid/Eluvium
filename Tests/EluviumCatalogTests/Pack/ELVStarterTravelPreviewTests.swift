@@ -41,7 +41,7 @@ struct ELVStarterTravelPreviewTests {
             ("https://www.booking.com/hotel/jp/tokyo-bay.zh-cn.html", "Tokyo Bay"),
             ("https://www.booking.com/Share-aBcD12", "Booking.com"),
             ("https://www.airbnb.com/rooms/12345678", "Airbnb"),
-            ("https://www.vrbo.com/1234567", "Vrbo"),
+            ("https://www.vrbo.com/1234567", "Vrbo #1234567"),
             ("https://www.agoda.com/hotel-zephyr/hotel/san-francisco-ca-us.html", "Hotel Zephyr"),
             ("https://www.agoda.com/en-us/hotel/bangkok-th.html", "Agoda"),
             ("https://www.expedia.com/Jackson-Hole-Hotels-Cowboy-Village-Resort.h894154.Hotel-Information", "Cowboy Village Resort"),

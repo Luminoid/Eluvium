@@ -2,7 +2,7 @@ import Foundation
 
 /// Picks the most relevant place node out of a page's JSON-LD
 /// (`jsonld.bestPlaceNode`) and normalizes its fields: a physical place
-/// (food / lodging / attraction) beats an event, then a product / tour. A
+/// (food / lodging / attraction / shopping) beats an event, then a product / tour. A
 /// node whose type maps to no category but that carries coordinates still
 /// qualifies, last — AllTrails types its trails "LocalBusiness" (unmapped),
 /// and dropping the node lost the trail's exact geo and name, leaving the
@@ -16,15 +16,18 @@ enum ELVJSONLDPlaceNode {
 
     static func best(in nodes: [ELVRawJSON]) -> Node? {
         let ranked = nodes.compactMap { node -> (node: ELVRawJSON, category: String?, priority: Int)? in
-            if let category = category(forTypes: types(of: node)) {
+            let types = types(of: node)
+            if let category = category(forTypes: types) {
                 let priority = switch category {
-                case "food", "lodging", "attraction": 0
+                case "food", "lodging", "attraction", "shopping": 0
                 case "event": 1
                 default: 2
                 }
                 return (node, category, priority)
             }
-            if geo(from: node) != nil { return (node, nil, 3) }
+            if geo(from: node) != nil || types.contains(where: { ["place", "localbusiness"].contains($0.lowercased()) }) {
+                return (node, nil, 3)
+            }
             return nil
         }
         guard let best = ranked.min(by: { $0.priority < $1.priority }) else { return nil }
@@ -48,6 +51,8 @@ enum ELVJSONLDPlaceNode {
                 return "lodging"
             case "touristattraction", "museum", "park", "amusementpark", "zoo", "aquarium", "landmarksorhistoricalbuildings", "touristdestination", "placeofworship", "beach", "nationalpark":
                 return "attraction"
+            case "store", "departmentstore", "shoppingcenter", "grocerystore", "bookstore", "clothingstore", "pharmacy":
+                return "shopping"
             case "event", "theaterevent", "musicevent", "festival", "exhibitionevent", "businessevent", "sportsevent":
                 return "event"
             // "productgroup" per the Chewy lesson: retailers type multi-variant
@@ -63,6 +68,75 @@ enum ELVJSONLDPlaceNode {
     }
 
     // MARK: - Field extractors (defensive: string-or-number, object-or-array)
+
+    static func countryCode(from node: ELVRawJSON) -> String? {
+        let country = node["address"]?["addressCountry"] ?? node["addressCountry"]
+        return ELVCountry.code(for: asString(country?["identifier"])) ?? ELVCountry.code(for: asString(country))
+    }
+
+    private struct Name {
+        let text: String
+        let language: String?
+    }
+
+    /// JSON-LD strings, language-tagged value objects, and compact language maps.
+    /// Keep the two fields on the same node so a nearby venue cannot supply a translation.
+    private static func names(_ value: ELVRawJSON?) -> [Name] {
+        guard let value else { return [] }
+        return (value.arrayValue ?? [value]).prefix(64).flatMap { part -> [Name] in
+            if let text = asString(part["@value"] ?? part) {
+                return [Name(text: text, language: part["@language"]?.stringValue)]
+            }
+            guard let entries = part.objectValue, entries.count <= 64 else { return [] }
+            return entries.keys.sorted().compactMap { tag in
+                guard tag.utf8.count <= 35, let code = Locale.Language(identifier: tag).languageCode, code.isISOLanguage,
+                      let text = entries[tag]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+                return Name(text: text, language: tag)
+            }
+        }
+    }
+
+    static func names(from node: ELVRawJSON, countryCode: String?, language: String = ELVRequestLocalization.language) -> (name: String?, original: String?) {
+        let primary = names(node["name"])
+        let alternatives = names(node["alternateName"])
+        let all = primary + alternatives
+        guard all.count > 1 else { return (all.first?.text, nil) }
+
+        func matching(_ identifier: String) -> String? {
+            let requested = Locale.Language(identifier: identifier)
+            var sameScript: String?
+            for name in all {
+                guard let tag = name.language, tag.utf8.count <= 35 else { continue }
+                let offered = Locale.Language(identifier: tag)
+                if offered.minimalIdentifier == requested.minimalIdentifier { return name.text }
+                if sameScript == nil, offered.languageCode == requested.languageCode, offered.script == requested.script { sameScript = name.text }
+            }
+            return sameScript
+        }
+
+        let local = ELVPlaceNames.localLanguage(countryCode: countryCode).flatMap(matching)
+        let name = matching(language) ?? primary.first(where: { $0.language == nil })?.text ?? local ?? all.first?.text
+        if let local { return (name, ELVPlaceNames.distinct(local, from: name)) }
+        let original = all.first { entry in
+            (entry.language == nil || countryCode == nil) && ELVPlaceNames.distinct(entry.text, from: name) != nil
+        }
+        return (name, original?.text)
+    }
+
+    /// A place can publish an ImageObject or a list of URLs and ImageObjects.
+    /// Try each with the normal image coercion, including URL resolution and HTTPS upgrade.
+    static func image(from node: ELVRawJSON, context: ELVExtractionContext, accepting: (URL) -> Bool = { _ in true }) -> ELVValue? {
+        guard let image = node["image"] else { return nil }
+        for entry in (image.arrayValue ?? [image]).prefix(32) {
+            for raw in [entry.stringValue, entry["contentUrl"]?.stringValue, entry["url"]?.stringValue] {
+                if let raw, case let .media(media)? = ELVCoercionEngine.apply(ELVCoercion(kind: "image"), to: .string(raw), context: context),
+                   accepting(media.url) {
+                    return .media(media)
+                }
+            }
+        }
+        return nil
+    }
 
     static func asString(_ value: ELVRawJSON?) -> String? {
         guard let value else { return nil }

@@ -154,8 +154,9 @@ struct ELVStarterTravelSourcesTests {
             #expect(!source.use.contains("gmapsMetas"), "\(id)")
             let metaStep = try #require(source.fetch?.resolvedSteps.last, "\(id)")
             let names = try #require(metaStep.fields, "\(id)").map(\.name)
-            #expect(names == ["metaNameRaw", "metaName", "address", "locality", "placeType", "category", "rating", "image"], "\(id)")
-            #expect(source.label == ["metaName", "title"], "\(id)")
+            #expect(names == ["metaNameRaw", "metaName", "originalPlaceName", "placeCountryCode", "address", "locality", "placeType", "category", "rating", "image"], "\(id)")
+            let labels = id == "gmaps.place.mapkit" ? ["metaName", "mapKitName", "title"] : ["metaName", "title"]
+            #expect(source.label == labels, "\(id)")
         }
         // The share source renders, so its metas ride the flat ladder.
         #expect(try declared("gmaps.share").use.contains("gmapsMetas"))
@@ -224,12 +225,35 @@ struct ELVStarterTravelSourcesTests {
     // MARK: - Apple Maps
 
     @Test
+    func `a regional Apple Maps place card keeps the pin and separates the place from its address`() throws {
+        let page = "https://maps.apple.com.cn/place?coordinate=35.6586%2C139.7454&name=Tokyo%20Tower&address=4%20Chome%2C%20Tokyo"
+        let record = try assemble(page)
+        #expect(record.sourceId == "applemaps.place")
+        #expect(record.fields["title"] == .text("Tokyo Tower"))
+        #expect(record.fields["address"] == .text("4 Chome, Tokyo"))
+        #expect(record.fields["geo"] == .geo(latitude: 35.6586, longitude: 139.7454))
+        #expect(record.fields["image"] == nil)
+    }
+
+    @Test
+    func `a Golden Gate Bridge example rejects a conflicting country but allows a missing lookup`() throws {
+        let pack = try loaded()
+        let source = try #require(pack.source(withId: "applemaps.place"))
+        let example = try #require(source.examples.first { $0.input.hasSuffix("?q=Golden+Gate+Bridge") })
+        var record = try assemble(example.input)
+        #expect(example.unmetExpectations(for: record).isEmpty)
+        record.fields["placeCountryCode"] = .text("CN")
+        #expect(example.unmetExpectations(for: record) == ["unexpected value for placeCountryCode"])
+        record.fields["placeCountryCode"] = .text("US")
+        #expect(example.unmetExpectations(for: record).isEmpty)
+    }
+
+    @Test
     func `Apple Maps reads the query label and ll coordinate, URL-only`() throws {
         let record = try assemble("https://maps.apple.com/?q=Ferry+Building&ll=37.7955,-122.3937")
         #expect(record.kind == "place")
         #expect(record.fields["title"] == .text("Ferry Building"))
-        // Apple's `ll` IS the place on a share link (TripDays parity), so it
-        // lands in `geo` through the viewport-named output.
+        // A legacy Apple Maps share uses `ll` for its pin.
         #expect(record.fields["geo"] == .geo(latitude: 37.7955, longitude: -122.3937))
     }
 
@@ -387,6 +411,24 @@ struct ELVStarterTravelSourcesTests {
         // No id in the URL means no identity, never a URL-hash stand-in.
         let cityOnly = try assemble("https://www.viator.com/tours/Paris")
         #expect(cityOnly.identities.isEmpty)
+    }
+
+    @Test
+    func `Agoda drops the property suffix and derives only a missing checkout from valid nights`() throws {
+        let page = "https://www.agoda.com/the-okura-tokyo-h9835566/hotel/tokyo-jp.html?checkIn=2026-09-12"
+        let stay = try assemble(page + "&los=2")
+        #expect(stay.fields["label"] == .text("The Okura Tokyo"))
+        #expect(utcDay(stay.fields["checkOut"]) == DateComponents(year: 2026, month: 9, day: 14))
+        let explicit = try assemble(page + "&los=2&checkOut=2026-09-16")
+        #expect(utcDay(explicit.fields["checkOut"]) == DateComponents(year: 2026, month: 9, day: 16))
+        let leap = try assemble("https://www.agoda.co.th/hotel-h2-suites/hotel/bangkok-th.html?checkin=2028-02-28&los=2")
+        #expect(utcDay(leap.fields["checkOut"]) == DateComponents(year: 2028, month: 3, day: 1))
+        for invalid in ["", "0", "-2", "2.5", "999999999999999999999", "1&los=2"] {
+            let record = try assemble(page + "&los=" + invalid)
+            #expect(record.fields["checkOut"] == nil)
+        }
+        let unrelated = try assemble("https://www.booking.com/hotel/us/example.html?checkin=2026-09-12&los=2")
+        #expect(unrelated.fields["checkOut"] == nil)
     }
 
     @Test
@@ -708,7 +750,7 @@ struct ELVRestaurantShareRegressionTests {
     @Test func `dianping keeps only shared name and link`() throws {
         let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
         let input = try #require(ELVPastedInput.parse("【BANANA+香蕉攀岩 (嘉里合集店)】 https://m.dianping.com/shopshare/example"))
-        let preview = try #require(pack.preview(input))
+        let preview = pack.preview(input)
         #expect(preview.record.sourceId == "dianping.place")
         #expect(preview.record.fields["title"] == .text("BANANA+香蕉攀岩 (嘉里合集店)"))
         #expect(preview.record.fields["geo"] == nil)
@@ -720,7 +762,7 @@ struct ELVRestaurantShareRegressionTests {
         let pack = try ELVStarterPack.load(capabilities: ELVCapabilities(fetchModes: ["http", "dom"], binaryVersion: "0.1"))
         for raw in ["https://tabelog.com/en/tokyo/A1301/A130101/13002251/", "https://s.tabelog.com/tokyo/A1301/A130101/13002251/"] {
             let input = try #require(ELVPastedInput.parse(raw))
-            let preview = try #require(pack.preview(input))
+            let preview = pack.preview(input)
             #expect(preview.record.sourceId == "tabelog.restaurant")
             #expect(preview.record.kind == "food")
             #expect(preview.record.fields["brand"] == .text("Tabelog"))

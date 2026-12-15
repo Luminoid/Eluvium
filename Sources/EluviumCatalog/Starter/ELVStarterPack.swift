@@ -258,7 +258,7 @@ private let starterPackPrologueJSON = """
 {
   "schemaVersion": 1,
   "schemaMinor": 5,
-  "packVersion": "2026.10.31-starter.1",
+  "packVersion": "2026.12.15-starter.4",
   "strongNamespaces": [
     "gmaps.feature", "applemaps.place", "komoot.tour",
     "x.tweet", "spotify", "applemusic.album", "applemusic.song", "xiaoyuzhou.podcast", "xiaoyuzhou.episode",
@@ -287,13 +287,16 @@ private let starterPackPrologueJSON = """
           { "from": { "urlQuery": "checkout_date" }, "as": "date", "format": "yyyy-MM-dd" },
           { "from": { "urlQuery": "chkout" }, "as": "date", "format": "yyyy-MM-dd" },
           { "from": { "urlQuery": "co" }, "as": "date", "format": "yyyy-MM-dd" },
-          { "from": { "urlQuery": "endDate" }, "as": "date", "format": "yyyy-MM-dd" }
+          { "from": { "urlQuery": "endDate" }, "as": "date", "format": "yyyy-MM-dd" },
+          { "from": { "native": "lodging.agodaCheckOut@1" }, "select": "checkOut" }
         ]}
       ]
     },
     "gmapsMetas": {
       "fields": [
         { "name": "metaName", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "name" }] },
+        { "name": "originalPlaceName", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "originalPlaceName" }] },
+        { "name": "placeCountryCode", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "placeCountryCode" }] },
         { "name": "title", "candidates": [
           { "from": { "native": "maps.splitPlaceLabel@1" }, "select": "name" },
           { "from": { "native": "place.littleEndianLabel@1", "input": { "label": "$field.metaName" } }, "select": "label",
@@ -307,11 +310,7 @@ private let starterPackPrologueJSON = """
         { "name": "placeType", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "type" }] },
         { "name": "category", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "category" }] },
         { "name": "rating", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "rating" }] },
-        { "name": "image", "candidates": [
-          { "from": { "meta": "og:image" },
-            "pipe": ["resolveURL", { "regexReplace": ["^(?!https://(?:[a-z0-9-]+\\\\.googleusercontent\\\\.com/|streetviewpixels-pa\\\\.googleapis\\\\.com/)).*$", ""] }],
-            "as": "image" }
-        ]}
+        { "name": "image", "candidates": [{ "from": { "native": "maps.classifyMetaSegments@1" }, "select": "image" }] }
       ]
     },
     "trailStats": {
@@ -333,6 +332,9 @@ private let starterPackPrologueJSON = """
     "placeNode": {
       "fields": [
         { "name": "placeName", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "name" }] },
+        { "name": "originalPlaceName", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "originalPlaceName" }] },
+        { "name": "placeCountryCode", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "placeCountryCode" }] },
+        { "name": "image", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "image" }] },
         { "name": "address", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "address" }] },
         { "name": "phone", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "phone" }] },
         { "name": "geo", "candidates": [{ "from": { "native": "jsonld.bestPlaceNode@1" }, "select": "geo" }] },
@@ -349,7 +351,7 @@ private let starterPackPrologueJSON = """
       "fetch": { "mode": "composite", "steps": [
         { "mode": "none" },
         { "mode": "http", "ua": "desktopSafari" },
-        { "mode": "dom", "ua": "desktopSafari", "settle": { "signals": ["jsonld", "og:title", "h1"] }, "when": "placeThin" }
+        { "mode": "dom", "ua": "desktopSafari", "settle": { "signals": ["jsonld", "og:title", "h1"], "maxPolls": 8 }, "when": "placeThin", "skipOnStatus": [429] }
       ]}
     },
     "httpEscalate": {

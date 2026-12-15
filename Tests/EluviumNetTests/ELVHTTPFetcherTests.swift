@@ -6,6 +6,26 @@ import Testing
 @Suite("Fetch budget")
 struct ELVFetchBudgetTests {
     @Test
+    func `A cookie free redirect cycle is stopped before the hop limit`() throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let start = try #require(URL(string: "https://example.org/place"))
+        let target = try #require(URL(string: "https://example.org/redirect"))
+        let task = session.dataTask(with: start)
+        let gate = ELVRedirectGuard()
+        let delegate: any URLSessionTaskDelegate = gate
+        for (index, url) in [target, start, target].enumerated() {
+            let response = try #require(HTTPURLResponse(url: url == start ? target : start, statusCode: 302, httpVersion: nil, headerFields: nil))
+            delegate.urlSession?(session, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: url)) { request in
+                #expect(request?.url == (index < 2 ? url : nil))
+            }
+            #expect(gate.refusalReason == (index < 2 ? nil : "redirect loop"))
+        }
+    }
+
+    @Test
     func `Budget clamps to the binary's ceiling`() {
         let budget = ELVFetchBudget(maxBytes: 999_000_000, timeout: 600)
         #expect(budget.maxBytes == ELVFetchBudget.maxBytesCeiling)

@@ -54,10 +54,10 @@ struct StoreAndCorpusTests {
         // (2026-10-11, 2026-10-12): an xhslink short link resolves to its
         // minter's account, and a note loads only with a share-minted token.
         // flighty.flight keeps one share; its others name their traveler.
-        // booking.share expands per-sharer app shares, exempt like xhslink.
+        // Booking and Dianping also use per-sharer tokens.
         // File sources (the iNaturalist / eBird CSVs, the WeRead notes
         // export) take files, not links; their corpus is fixture text.
-        let exempt: Set = ["komoot.route", "shortlinks.media", "xiaohongshu.post", "flighty.flight", "booking.share"]
+        let exempt: Set = ["komoot.route", "shortlinks.media", "xiaohongshu.post", "flighty.flight", "booking.share", "dianping.place"]
         for source in pack.sources where source.seed == nil && !exempt.contains(source.id) && source.match?.file == nil {
             #expect(source.examples.count >= 2, "\(source.id) has \(source.examples.count) examples")
             // Web links, or an app-scheme source's own scheme (URL-only, so the
@@ -86,10 +86,44 @@ struct StoreAndCorpusTests {
         for example in kaya.examples {
             let url = try #require(URL(string: example.input))
             #expect(registry.recognize(url)?.sourceId == "kaya.climb", "\(example.input)")
+            let eligible = kaya.fetch?.resolvedSteps.filter { $0.mode == "dom" && $0.permits(url: url, didProduce: false, lastStatus: 0, extracted: [:]) } ?? []
+            #expect(eligible.count == 1)
+            #expect(eligible.first?.settle?.pollSeconds == 0.5)
+            #expect((eligible.first?.url != nil) == (url.path == "/share/climb"))
         }
         // The canonical slug shape the SPA redirects to recognizes too.
         let slug = try #require(URL(string: "https://kaya-app.kayaclimb.com/climb/Movement-Sunnyvale-v6-18695239"))
         #expect(registry.recognize(slug)?.sourceId == "kaya.climb")
+    }
+
+    @Test
+    func `Kaya shows a pasted title before rendering and reads lazy photos and formatted headings`() async throws {
+        await ExampleStore.shared.ready()
+        let store = ExampleStore.shared
+        let source = try #require(store.filePack.source(withId: "kaya.climb"))
+        let input = try #require(ELVPastedInput.parse("My climb https://app.kayaclimb.com/share/climb?climb_id=2062530"))
+        let preview = store.preview(input)
+        #expect(preview.record.externalId == "2062530")
+        #expect(preview.record.fields["title"] == .text("My climb"))
+        #expect(preview.needsFullRun)
+
+        let step = try #require(source.fetch?.resolvedSteps.first { $0.mode == "dom" })
+        let queries = source.cssQueries(for: step)
+        let lazyImage = try #require(queries.first { $0.attr == "@data-src" })
+        let gym = try #require(queries.first { $0.selector.contains("/gym/") })
+        let image = "https://assets.plastick.rocks/sample/climb.jpg"
+        var document = ELVDocument(html: #"<h1 class="route">White 5.10d</h1>"#)
+        document.cssResults = [lazyImage.key: image, gym.key: "Example Gym"]
+        let context = ELVExtractionContext(url: input.url, document: document, paste: ELVPasteContext(input: input))
+        let fields = ELVExtractor.extract(fields: source.fields, context: context).values
+        #expect(fields["title"] == .text("White 5.10d"))
+        #expect(fields["gym"] == .text("Example Gym"))
+        #expect(fields["grade"] == .text("5.10d"))
+        guard case let .media(media)? = fields["image"] else {
+            Issue.record("The climb photo was missing")
+            return
+        }
+        #expect(media.url.absoluteString == image)
     }
 
     @Test
@@ -227,7 +261,311 @@ struct StoreAndCorpusTests {
         #expect(table.frame.minY > 0)
         #expect(table.frame.maxY <= panel.frame.minY)
         #expect(abs(panel.frame.height - 874 * 0.42) < 1)
-        #expect(abs(panel.frame.maxY - 874) < 1)
+        #expect(abs(panel.frame.maxY - pageView.bounds.maxY) < 1)
+    }
+
+    @Test(arguments: [UIUserInterfaceSizeClass.compact, .regular])
+    func `Example results scroll to the screen edge and finish above the home indicator`(_ width: UIUserInterfaceSizeClass) throws {
+        let page = ExamplesViewController()
+        page.traitOverrides.horizontalSizeClass = width
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        // Lay out offscreen without starting a window appearance transition.
+        // Exercise a nonzero inset even on a device without a home indicator.
+        page.additionalSafeAreaInsets.bottom = LMKSpacing.large
+        page.view.frame = window.bounds
+        window.addSubview(page.view)
+        window.layoutIfNeeded()
+        try #require(page.view.safeAreaInsets.bottom > 0)
+        let scroll = try #require(page.view.subviews.compactMap { $0 as? UIScrollView }.first { !($0 is UITableView) })
+        let stack = try #require(scroll.subviews.compactMap { $0 as? UIStackView }.first)
+        let panel = try #require(stack.arrangedSubviews.compactMap { $0 as? RecordPanelView }.first)
+        panel.clear()
+        panel.loadingView.startLoading(message: "Loading…")
+        var preview = ELVRecord(sourceId: "example.trail", kind: "trail", fields: ["title": .text("Mist Trail")])
+        panel.preview(preview)
+        page.view.layoutIfNeeded()
+        let safeBottom = page.view.safeAreaLayoutGuide.layoutFrame.maxY
+        #expect(abs(scroll.frame.maxY - page.view.bounds.maxY) < 1)
+        #expect(abs(scroll.adjustedContentInset.bottom - page.view.safeAreaInsets.bottom) < 1)
+        let end = panel.convert(panel.bounds, to: page.view).maxY
+        #expect(end <= safeBottom - LMKSpacing.large + 1)
+
+        preview.fields["summary"] = .text(String(repeating: "A long example description. ", count: 100))
+        panel.preview(preview)
+        page.view.layoutIfNeeded()
+        let offset = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
+        #expect(offset > 0)
+        scroll.contentOffset.y = offset
+        page.view.layoutIfNeeded()
+        let last = panel.convert(panel.bounds, to: page.view).maxY
+        #expect(abs(last + LMKSpacing.large - safeBottom) < 1)
+    }
+
+    @Test
+    func `The paste preview scrolls clear of the tab bar and the keyboard`() async throws {
+        await ExampleStore.shared.ready()
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let tabs = UITabBarController()
+        let page = PasteViewController()
+        tabs.viewControllers = [page]
+        window.rootViewController = tabs
+        window.makeKeyAndVisible()
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+            previousWindow?.makeKey()
+        }
+        window.layoutIfNeeded()
+        let field = try #require(page.stackView.arrangedSubviews.compactMap { $0 as? LMKTextView }.first)
+        let panel = try #require(page.stackView.arrangedSubviews.compactMap { $0 as? RecordPanelView }.first)
+        field.text = "https://maps.apple.com/?q=Tokyo+Tower&ll=35.6586,139.7454"
+        field.textViewDidChange(field.textView)
+        await page.previewTask?.value
+        #expect(panel.record != nil)
+        let scroll = page.scrollView
+        func lastRowBottom() -> CGFloat {
+            window.layoutIfNeeded()
+            scroll.contentOffset.y = max(0, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            return panel.convert(panel.bounds, to: window).maxY
+        }
+        let safeBottom = page.view.convert(page.view.safeAreaLayoutGuide.layoutFrame, to: window).maxY
+        #expect(lastRowBottom() <= safeBottom - LMKSpacing.large + 1)
+        try #require(field.textView.becomeFirstResponder())
+        let keyboard = window.bounds.divided(atDistance: window.bounds.height / 3, from: .maxYEdge).slice
+        NotificationCenter.default.post(name: UIResponder.keyboardDidChangeFrameNotification, object: nil, userInfo: [
+            UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: window.convert(keyboard, to: nil as UIWindow?)),
+        ])
+        #expect(lastRowBottom() <= keyboard.minY - LMKSpacing.large + 1)
+    }
+
+    @Test
+    func `A paste shows its local details alongside accessible progress`() async throws {
+        await ExampleStore.shared.ready()
+        let panel = RecordPanelView()
+        let url = try #require(URL(string: "https://www.reddit.com/r/programming/"))
+        var completed = false
+        panel.resolve(.paste(ELVPastedInput(url: url))) { completed = true }
+        let task = try #require(panel.resolveTask)
+        #expect(panel.loadingView.isLoading)
+        #expect(!panel.loadingView.isHidden)
+        #expect(panel.loadingView.accessibilityLabel == "Loading from www.reddit.com…")
+        #expect(panel.status.isHidden)
+        #expect(panel.record?.fields["title"] == .text("r/programming"))
+
+        await task.value
+        #expect(completed)
+        #expect(panel.resolveTask == nil)
+        #expect(panel.loadingView.isHidden)
+        #expect(!panel.loadingView.isLoading)
+        #expect(panel.status.message == nil)
+        #expect(panel.record?.fields["title"] == .text("r/programming"))
+    }
+
+    @Test
+    func `A card receives the local spelling then ordered network updates and a single final result`() async throws {
+        await ExampleStore.shared.ready()
+        let paste = "Mist Trail on AllTrails https://www.alltrails.com/trail/us/california/mist-trail"
+        let input = try #require(InputParser.input(in: paste, policy: ExampleStore.shared.pastePolicy))
+        var enriched = ExampleStore.shared.preview(input).record
+        enriched.fields["difficulty"] = .text("Moderate")
+        var complete = enriched
+        complete.fields["duration"] = .duration(5400)
+        let panel = RecordPanelView { [enriched, complete] _, progress, update in
+            progress(.fetch)
+            update?(enriched)
+            progress(.assemble)
+            return ELVPipelineRun(result: .record(complete), trace: ELVRunTrace())
+        }
+        var records = [ELVRecord]()
+        var loading = [Bool]()
+        panel.onDisplay = { [weak panel] record in
+            records.append(record)
+            loading.append(panel?.loadingView.isLoading == true)
+        }
+        panel.resolve(.paste(input))
+        let task = try #require(panel.resolveTask)
+        #expect(panel.record?.displayTitle == "Mist Trail")
+        #expect(records.count == 1)
+        await task.value
+        #expect(records == [ExampleStore.shared.preview(input).record, enriched, complete])
+        #expect(loading == [true, true, false])
+        #expect(panel.record == complete)
+        #expect(panel.status.isHidden)
+    }
+
+    @Test
+    func `A failed lookup keeps the last available record and explains the remaining gap`() async throws {
+        await ExampleStore.shared.ready()
+        let url = try #require(URL(string: "https://example.org/place"))
+        let record = ELVRecord(sourceId: "generic.opengraph", kind: "place", fields: ["title": .text("Lake House")])
+        let panel = RecordPanelView { _, _, update in
+            update?(record)
+            return ELVPipelineRun(result: .failed(.offline, sourceId: record.sourceId), trace: ELVRunTrace())
+        }
+        panel.resolve(.url(url, example: nil))
+        #expect(panel.record?.displayTitle == "example.org")
+        await panel.resolveTask?.value
+        #expect(panel.record == record)
+        #expect(panel.status.status == .warning)
+        #expect(panel.status.message?.contains("offline") == true)
+        #expect(panel.loadingView.isHidden)
+    }
+
+    @Test
+    func `Changing links midway through queued updates discards the old card and completion`() async throws {
+        await ExampleStore.shared.ready()
+        let url = try #require(URL(string: "https://example.org/place"))
+        let replacementURL = try #require(URL(string: "https://www.reddit.com/r/programming/"))
+        let replacement = ELVPastedInput(url: replacementURL)
+        let latest = ExampleStore.shared.preview(replacement).record
+        let first = ELVRecord(sourceId: "generic.opengraph", kind: "place", fields: ["title": .text("Lake House")])
+        let obsolete = ELVRecord(sourceId: "generic.opengraph", kind: "place", fields: ["title": .text("Old venue")])
+        let panel = RecordPanelView { input, _, update in
+            if case .url = input {
+                update?(first)
+                update?(obsolete)
+                return ELVPipelineRun(result: .record(obsolete), trace: ELVRunTrace())
+            }
+            return ELVPipelineRun(result: .record(latest), trace: ELVRunTrace())
+        }
+        var displayed = [ELVRecord]()
+        panel.onDisplay = { [weak panel] record in
+            displayed.append(record)
+            if record == first { panel?.resolve(.paste(replacement)) }
+        }
+        var obsoleteCompletion = false
+        panel.resolve(.url(url, example: nil)) { obsoleteCompletion = true }
+        let oldTask = try #require(panel.resolveTask)
+        await oldTask.value
+        await panel.resolveTask?.value
+        #expect(oldTask.isCancelled)
+        #expect(!obsoleteCompletion)
+        #expect(displayed.contains(first))
+        #expect(!displayed.contains(obsolete))
+        #expect(panel.record == latest)
+        #expect(!panel.loadingView.isLoading)
+    }
+
+    @Test
+    func `A pushed page keeps the preview visible and names the page immediately`() async throws {
+        await ExampleStore.shared.ready()
+        let url = try #require(URL(string: "https://www.reddit.com/r/programming/"))
+        let page = RecordCardViewController(url: url)
+        page.loadViewIfNeeded()
+        let panel = try #require(page.stackView.arrangedSubviews.compactMap { $0 as? RecordPanelView }.first)
+        #expect(panel.record?.displayTitle == "r/programming")
+        #expect(page.navigationBar?.title == "r/programming")
+        #expect(panel.loadingView.isLoading)
+        await panel.resolveTask?.value
+        #expect(panel.loadingView.isHidden)
+        #expect(panel.record?.displayTitle == "r/programming")
+    }
+
+    @Test
+    func `A failed fetch replaces the spinner with an error`() async throws {
+        await ExampleStore.shared.ready()
+        let panel = RecordPanelView()
+        // A missing list fails locally, without relying on a server.
+        panel.resolve(.seed(ELVSource(id: "test.missing", kind: "list")))
+        let task = try #require(panel.resolveTask)
+        #expect(panel.loadingView.isLoading)
+
+        await task.value
+        #expect(panel.resolveTask == nil)
+        #expect(panel.loadingView.isHidden)
+        #expect(panel.record == nil)
+        #expect(panel.status.status == .error)
+        #expect(!panel.status.isHidden)
+    }
+
+    @Test
+    func `Only the latest example can replace progress with a result`() async throws {
+        await ExampleStore.shared.ready()
+        let panel = RecordPanelView()
+        let url = try #require(URL(string: "https://www.reddit.com/r/programming/"))
+        let example = ELVExample(input: url.absoluteString, expectedKind: "link", expectedNonEmpty: ["missing"])
+        var obsoleteCompletion = false
+        panel.resolve(.paste(ELVPastedInput(url: url))) { obsoleteCompletion = true }
+        let previous = try #require(panel.resolveTask)
+        panel.resolve(.url(url, example: example))
+        let latest = try #require(panel.resolveTask)
+        #expect(previous.isCancelled)
+        #expect(panel.loadingView.isLoading)
+
+        await previous.value
+        await latest.value
+        #expect(!obsoleteCompletion)
+        #expect(panel.record != nil)
+        #expect(panel.loadingView.isHidden)
+        #expect(panel.status.status == .warning)
+        #expect(panel.status.message?.contains("missing") == true)
+
+        panel.resolve(.paste(ELVPastedInput(url: url)))
+        let cancelled = try #require(panel.resolveTask)
+        panel.clear()
+        #expect(cancelled.isCancelled)
+        #expect(panel.loadingView.isHidden)
+        await cancelled.value
+        #expect(panel.record == nil)
+        #expect(panel.status.message == nil)
+    }
+
+    @Test
+    func `Editing a pending paste cancels the old link and enables Resolve`() async throws {
+        await ExampleStore.shared.ready()
+        let page = PasteViewController()
+        page.loadViewIfNeeded()
+        let views = page.stackView.arrangedSubviews
+        let field = try #require(views.compactMap { $0 as? LMKTextView }.first)
+        let panel = try #require(views.compactMap { $0 as? RecordPanelView }.first)
+        let button = try #require(views.compactMap { $0 as? LMKButton }.first)
+        field.text = "https://www.reddit.com/r/programming/"
+        page.resolveFromMenu(nil)
+        let task = try #require(panel.resolveTask)
+        #expect(!button.isEnabled)
+        #expect(panel.loadingView.isLoading)
+
+        field.text = "Another link"
+        field.textViewDidChange(field.textView)
+        #expect(task.isCancelled)
+        #expect(button.isEnabled)
+        #expect(panel.loadingView.isHidden)
+        await task.value
+        #expect(panel.record == nil)
+    }
+
+    @Test
+    func `Editing after a completed resolve updates the preview offline and clears it for plain text`() async throws {
+        await ExampleStore.shared.ready()
+        let page = PasteViewController()
+        page.loadViewIfNeeded()
+        let views = page.stackView.arrangedSubviews
+        let field = try #require(views.compactMap { $0 as? LMKTextView }.first)
+        let panel = try #require(views.compactMap { $0 as? RecordPanelView }.first)
+        field.text = "https://www.reddit.com/r/programming/"
+        page.resolveFromMenu(nil)
+        await panel.resolveTask?.value
+        #expect(panel.record?.displayTitle == "r/programming")
+
+        field.text = "Mist Trail on AllTrails https://www.alltrails.com/trail/us/california/mist-trail"
+        field.textViewDidChange(field.textView)
+        #expect(panel.record == nil)
+        await page.previewTask?.value
+        #expect(panel.record?.displayTitle == "Mist Trail")
+        #expect(panel.resolveTask == nil)
+        #expect(!panel.loadingView.isLoading)
+
+        field.text = "Breakfast"
+        field.textViewDidChange(field.textView)
+        #expect(panel.record == nil)
+        await page.previewTask?.value
+        page.resolveFromMenu(nil)
+        #expect(panel.resolveTask == nil)
+        #expect(panel.record == nil)
+        #expect(panel.status.status == .warning)
     }
 
     @Test
@@ -267,6 +605,8 @@ struct StoreAndCorpusTests {
         // The starter pack claims the Maps app scheme, so its policy does.
         #expect(InputParser.input(in: "comgooglemaps://?q=Tokyo+Tower", policy: policy) != nil)
         #expect(InputParser.input(in: "just some text", policy: policy) == nil)
+        #expect(InputParser.input(in: "Breakfast", policy: policy) == nil)
+        #expect(InputParser.input(in: "hello@example.com", policy: policy) == nil)
         #expect(InputParser.input(in: "ftp://example.com/file", policy: policy) == nil)
     }
 

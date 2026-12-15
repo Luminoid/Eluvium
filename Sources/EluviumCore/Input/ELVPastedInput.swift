@@ -96,16 +96,15 @@ public struct ELVPastedInput: Sendable, Hashable {
             let prefix = String(trimmed[..<opening]).trimmingCharacters(in: .whitespacesAndNewlines)
             let leading = prefix.isEmpty ? label : prefix
             let target = String(trimmed[separator.upperBound ..< trimmed.index(before: trimmed.endIndex)])
-            if let link = Self.link(target, policy: policy) {
-                return Self(text: trimmed, urlText: link.urlText, url: link.url, leadingText: leading, blurb: leading)
-            }
+            guard let link = strictToken(target, policy: policy) else { return nil }
+            return Self(text: trimmed, urlText: link.urlText, url: link.url, leadingText: leading, blurb: leading)
         }
         guard !trimmed.isEmpty else { return nil }
         if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
             return strictToken(trimmed, policy: policy)
         }
         guard let embedded = firstEmbeddedLink(in: trimmed, policy: policy),
-              let url = URL(string: embedded.token), hasAddress(url)
+              let url = parsedURL(embedded.token), hasAddress(url)
         else { return nil }
         let blurb = trimmed.replacingOccurrences(of: embedded.token, with: " ")
         return Self(
@@ -125,8 +124,21 @@ public struct ELVPastedInput: Sendable, Hashable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
         let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
-        guard let url = URL(string: normalized), hasAddress(url) else { return nil }
+        guard let url = parsedURL(normalized), hasAddress(url) else { return nil }
         return Self(text: trimmed, urlText: normalized, url: url, leadingText: nil, blurb: nil)
+    }
+
+    /// A share may have literal Unicode next to already escaped query
+    /// values. Foundation's automatic repair would turn %20 into %2520.
+    /// Escape just the suffix, leaving international host names to URL.
+    private static func parsedURL(_ text: String) -> URL? {
+        if text.contains("%"), let scheme = text.range(of: "://"),
+           let split = text[scheme.upperBound...].firstIndex(where: { "/?#".contains($0) }),
+           text[split...].utf8.contains(where: { $0 >= 128 }),
+           let suffix = String(text[split...]).addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.union(CharacterSet(charactersIn: "%#[]"))) {
+            return URL(string: String(text[..<split]) + suffix)
+        }
+        return URL(string: text)
     }
 
     /// A single token through the strict gate: a known scheme only (a paste
@@ -174,21 +186,50 @@ public struct ELVPastedInput: Sendable, Hashable {
 /// The human names a share blurb's lead-in can carry, derived once the
 /// brand of the matched source is known.
 public enum ELVShareLabel {
-    /// The "<name> on <Brand>" form (AllTrails, Yelp, Google Maps): the
-    /// lead-in's last non-empty line with a separator + brand suffix
-    /// stripped, case-insensitively. Nil for arbitrary lead-in text ("Check
-    /// this out"), so only a deliberately named share yields a name.
+    private static let travelBrands: Set<String> = ["agoda", "alltrails", "expedia", "hotels.com", "klook", "vrbo", "yelp"]
+    private static let genericShareNames: Set<String> = [
+        "check this out", "this", "this activity", "this business", "this hotel", "this listing", "this place",
+        "this property", "this rental", "this restaurant", "this stay", "this trail", "this vacation rental",
+    ]
+
+    /// Reads a deliberately named share such as "Mist Trail on AllTrails".
+    /// Trail shares may append stats after the name. The brand marker must
+    /// still be present, so arbitrary prose cannot replace a URL title.
     public static func suffixed(leading: String, brand: String, separators: [String]) -> String? {
         guard !brand.isEmpty else { return nil }
-        let lastLine = leading.split(whereSeparator: \.isNewline).last.map(String.init) ?? leading
-        let name = lastLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        for separator in separators {
-            let suffix = separator + brand
-            guard name.lowercased().hasSuffix(suffix.lowercased()) else { continue }
-            let stripped = String(name.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            return stripped.isEmpty ? nil : stripped
+        let travel = travelBrands.contains(brand.lowercased())
+        let trail = brand.caseInsensitiveCompare("AllTrails") == .orderedSame
+        for line in leading.split(whereSeparator: \.isNewline).reversed() {
+            var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if travel {
+                while let last = text.last, "!.:！。：".contains(last) {
+                    text.removeLast()
+                }
+            }
+            for separator in separators {
+                guard let range = text.range(of: separator + brand, options: [.caseInsensitive, .backwards]) else { continue }
+                let tail = text[range.upperBound...]
+                guard tail.isEmpty || (trail && (tail.hasPrefix(" · ") || tail.hasPrefix(" • ")) && hasTrailStats(String(tail))) else { continue }
+                var name = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                if trail, let divider = name.firstIndex(where: { $0 == "·" || $0 == "•" }), hasTrailStats(String(name[divider...])) {
+                    name = name[..<divider].trimmingCharacters(in: .whitespaces)
+                }
+                if travel {
+                    if let prefix = name.range(of: "Check out ", options: [.caseInsensitive, .anchored]) {
+                        name = name[prefix.upperBound...].trimmingCharacters(in: .whitespaces)
+                    }
+                    guard !genericShareNames.contains(name.lowercased()) else { return nil }
+                }
+                return name.isEmpty ? nil : name
+            }
+            guard trail, hasTrailStats(text) else { return nil }
         }
         return nil
+    }
+
+    private static func hasTrailStats(_ text: String) -> Bool {
+        ELVTrailStats.parse(fromText: text) != nil || ELVTrailStats.sharedRating(in: text) != nil
     }
 
     /// The whole lead-in as a title (social posts carry their title in the

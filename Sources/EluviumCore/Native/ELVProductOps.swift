@@ -11,7 +11,18 @@ extension ELVNativeOps {
             let node = best.raw
             var outputs: [String: ELVValue] = [:]
             if let category = best.category { outputs["category"] = .text(category) }
-            if let name = ELVJSONLDPlaceNode.asString(node["name"]) { outputs["name"] = .text(name) }
+            // Product pages use this op for commerce fields. Their model
+            // names and variants are not alternative place names.
+            if ELVJSONLDPlaceNode.types(of: node).contains(where: { ["product", "productgroup"].contains($0.lowercased()) }) {
+                if let name = ELVJSONLDPlaceNode.asString(node["name"]) { outputs["name"] = .text(name) }
+            } else {
+                let country = ELVJSONLDPlaceNode.countryCode(from: node)
+                let names = ELVJSONLDPlaceNode.names(from: node, countryCode: country)
+                if let name = names.name { outputs["name"] = .text(name) }
+                if let original = names.original { outputs["originalPlaceName"] = .text(original) }
+                if let country { outputs["placeCountryCode"] = .text(country) }
+                outputs["image"] = ELVJSONLDPlaceNode.image(from: node, context: context)
+            }
             if let brand = ELVJSONLDPlaceNode.brand(from: node) { outputs["brand"] = .text(brand) }
             if let address = ELVJSONLDPlaceNode.addressString(from: node["address"]) { outputs["address"] = .text(address) }
             if let phone = ELVJSONLDPlaceNode.asString(node["telephone"]) { outputs["phone"] = .text(phone) }

@@ -4,6 +4,21 @@ import Testing
 
 @Suite("Fetch-step URL preconditions")
 struct ELVFetchPreconditionTests {
+    @Test
+    func `retry exclusions take priority over missing fields and do not require an earlier record`() throws {
+        let wire = #"{"mode":"dom","skipOnStatus":429,"when":{"missingAny":"title"}}"#
+        let step = try JSONDecoder().decode(ELVFetchStep.self, from: Data(wire.utf8))
+        let url = try #require(URL(string: "https://example.com/"))
+        for produced in [true, false] {
+            #expect(!step.permits(url: url, didProduce: produced, lastStatus: 429, extracted: [:]))
+            #expect(step.permits(url: url, didProduce: produced, lastStatus: 200, extracted: [:]))
+        }
+        #expect(!step.permits(url: url, didProduce: true, lastStatus: 200, extracted: ["title": .text("Place")]))
+        let plan = ELVFetchPlan(mode: "composite", steps: [ELVFetchStep(mode: "http"), ELVFetchStep(mode: "dom", skipOnStatus: [403, 429])])
+        #expect(plan.gatingModes == ["http"])
+        #expect(ELVFetchStep(mode: "dom").permits(url: url, didProduce: false, lastStatus: 429, extracted: [:]))
+    }
+
     private func load(_ json: String) throws -> ELVLoadedPack {
         try ELVPackLoader.load(embedded: Data(json.utf8), capabilities: ELVCapabilities(fetchModes: ["http"], binaryVersion: "0.1"))
     }

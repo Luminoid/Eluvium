@@ -34,7 +34,6 @@ final class ExamplesViewController: UIViewController {
     private var sections: [ExampleCorpus.Section] = []
     /// Internal so tests can await the corpus load deterministically.
     private(set) var packLoadTask: Task<Void, Never>?
-    private var runTask: Task<Void, Never>?
 
     private lazy var navigationBar: LMKNavigationBar = {
         let bar = LMKNavigationBar()
@@ -60,6 +59,7 @@ final class ExamplesViewController: UIViewController {
     private lazy var resultsScrollView: UIScrollView = {
         let scrollView = UIScrollView()
         scrollView.alwaysBounceVertical = true
+        // Scroll to the screen edge. UIKit adds the safe area after the stack's bottom margin.
         scrollView.contentInsetAdjustmentBehavior = .automatic
         return scrollView
     }()
@@ -132,7 +132,6 @@ final class ExamplesViewController: UIViewController {
     }
 
     deinit {
-        runTask?.cancel()
         packLoadTask?.cancel()
     }
 
@@ -185,6 +184,10 @@ final class ExamplesViewController: UIViewController {
     }
 
     private func togglePresentation() {
+        if resultsPresentation == .panel, recordPanel.resolveTask != nil {
+            recordPanel.clear()
+            recordPanel.status.show("Tap an example to run it through the live pipeline.", status: .neutral)
+        }
         resultsPresentation = resultsPresentation == .panel ? .page : .panel
     }
 
@@ -272,6 +275,7 @@ final class ExamplesViewController: UIViewController {
             // must read as one, not as a dead tap.
             let message = "\(example.input)\nThat example is not a valid URL, so it cannot run."
             if resultsPresentation == .panel {
+                recordPanel.clear()
                 recordPanel.status.showOutcome(message, status: .warning)
             } else {
                 LMKErrorHandler.present(from: self, message: message, severity: .warning)
@@ -287,24 +291,8 @@ final class ExamplesViewController: UIViewController {
             )
             return
         }
-        runTask?.cancel()
-        // Clear the previous record before running, so a failed run can't
-        // leave stale browse affordances live.
-        recordPanel.clear()
         resultsScrollView.setContentOffset(.zero, animated: false)
-        runTask = ResolveFlow.run(.url(url, example: example), status: recordPanel.status, messagePrefix: url.absoluteString, onRecord: { [weak self] record in
-            guard let self else { return }
-            // The corpus's declared expectations, asserted at run time right
-            // where the row surfaces them, via the same check the log line
-            // records (kind must match, expected fields must be non-empty).
-            let unmet = example.unmetExpectations(for: record)
-            if unmet.isEmpty {
-                recordPanel.status.show(url.absoluteString, status: .neutral)
-            } else {
-                recordPanel.status.showOutcome("\(url.absoluteString)\nExpectations unmet: \(unmet.joined(separator: "; ")).", status: .warning)
-            }
-            recordPanel.present(record)
-        })
+        recordPanel.resolve(.url(url, example: example))
     }
 }
 

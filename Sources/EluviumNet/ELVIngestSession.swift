@@ -1,5 +1,6 @@
 import EluviumCore
 import Foundation
+import Synchronization
 
 /// Session-scoped ingestion over `ELVPipeline`: a per-session result cache
 /// plus in-flight coalescing ("caching and retry are policy, not
@@ -43,7 +44,13 @@ public actor ELVIngestSession {
     /// never cancels the shared task (`Task.value` on a non-throwing task
     /// does not propagate it), so a dismissed preview leaves the enrich's
     /// await — and the eventual cache pin — intact.
-    private var inFlight: [String: Task<ELVPipelineRun, Never>] = [:]
+    private struct SharedRun {
+        let task: Task<ELVPipelineRun, Never>
+        var latest: ELVRecord?
+        var listeners: [ELVPipeline.UpdateHandler]
+    }
+
+    private var inFlight: [String: SharedRun] = [:]
     /// Bumped by `reset()`: a run minted before the reset completes for its
     /// awaiters but never pins into the fresh cache.
     private var generation = 0
@@ -58,32 +65,34 @@ public actor ELVIngestSession {
         // Orphaned chases die with the session: nothing can be awaiting
         // them here, because an executing `ingest` call keeps the actor
         // alive.
-        for task in inFlight.values {
-            task.cancel()
+        for run in inFlight.values {
+            run.task.cancel()
         }
     }
 
     /// Runs `url` through the pipeline, consulting the session cache first
     /// and joining (or minting) the shared in-flight run. A cache hit
     /// returns before any stage fires; `progress` fires only for the call
-    /// that mints the run — a joiner awaits silently. A cache hit returns
+    /// that mints the run. A cache hit returns
     /// the original run with `trace.servedFromCache` set: the trace
     /// describes the run that produced the record, and no request left.
-    public func ingest(url: URL, progress: ELVPipeline.ProgressHandler? = nil) async -> ELVPipelineRun {
-        await ingest(input: ELVPastedInput(url: url), progress: progress)
+    public func ingest(url: URL, progress: ELVPipeline.ProgressHandler? = nil, onUpdate: ELVPipeline.UpdateHandler? = nil) async -> ELVPipelineRun {
+        await ingest(input: ELVPastedInput(url: url), progress: progress, onUpdate: onUpdate)
     }
 
     /// `ingest(url:)` for pasted input. The cache key adds the paste's
     /// blurb and `userLabel` to the canonical URL: two pastes of one link
     /// with different blurbs are different inputs (one may carry stats the
     /// other lacks), while a preview and the post-save enrich of the same
-    /// paste still share one run. `expanded`, like `progress`, reaches only
-    /// the call that mints the run.
+    /// paste still share one run. A joining `onUpdate` receives the latest
+    /// provisional record and all remaining updates in order. Cancellation
+    /// stops that caller's updates while the shared request runs to completion.
     public func ingest(
         input: ELVPastedInput,
         userLabel: String? = nil,
         progress: ELVPipeline.ProgressHandler? = nil,
-        expanded: ELVPipeline.ExpansionHandler? = nil
+        expanded: ELVPipeline.ExpansionHandler? = nil,
+        onUpdate: ELVPipeline.UpdateHandler? = nil
     ) async -> ELVPipelineRun {
         let url = ELVURLPolicy.httpsUpgraded(input.url)
         let key = cacheKey(for: url, input: input, userLabel: userLabel)
@@ -92,8 +101,27 @@ public actor ELVIngestSession {
             ELVLog.debug(.fetch, "Ingest cache hit source=\(cached.trace.sourceIds.last ?? "-") host=\(ELVLogFormat.host(url))")
             return cached
         }
-        if let running = inFlight[key] { return await running.value }
-        return await mintTask(input: input, userLabel: userLabel, key: key, progress: progress, expanded: expanded).value
+        let listener = Mutex(Task.isCancelled ? nil : onUpdate)
+        let receive: ELVPipeline.UpdateHandler = { record in
+            // Invoke outside the lock. A handler can cancel its own caller.
+            let notify = listener.withLock { $0 }
+            notify?(record)
+        }
+        let task: Task<ELVPipelineRun, Never>
+        if let running = inFlight[key] {
+            if onUpdate != nil {
+                inFlight[key]?.listeners.append(receive)
+                if let latest = running.latest { receive(latest) }
+            }
+            task = running.task
+        } else {
+            task = mintTask(input: input, userLabel: userLabel, key: key, progress: progress, expanded: expanded, onUpdate: onUpdate == nil ? nil : receive)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            listener.withLock { $0 = nil }
+        }
     }
 
     /// The offline preview of `input` (`ELVLoadedPack.preview`): synchronous
@@ -123,16 +151,37 @@ public actor ELVIngestSession {
         userLabel: String?,
         key: String,
         progress: ELVPipeline.ProgressHandler?,
-        expanded: ELVPipeline.ExpansionHandler?
+        expanded: ELVPipeline.ExpansionHandler?,
+        onUpdate: ELVPipeline.UpdateHandler?
     ) -> Task<ELVPipelineRun, Never> {
         let minted = generation
         let task = Task { [pipeline, weak self] in
-            let result = await pipeline.run(input: input, userLabel: userLabel, progress: progress, expanded: expanded)
+            // Drain the ordered stream before returning the final record.
+            // A task per callback could publish an older card after completion.
+            let (stream, continuation) = AsyncStream<ELVRecord>.makeStream()
+            async let outcome: ELVPipelineRun = {
+                defer { continuation.finish() }
+                return await pipeline.run(input: input, userLabel: userLabel, progress: progress, expanded: expanded, onUpdate: { record in
+                    continuation.yield(record)
+                })
+            }()
+            for await update in stream {
+                await self?.publish(update, key: key, mintedIn: minted)
+            }
+            let result = await outcome
             await self?.finish(key: key, mintedIn: minted, result: result)
             return result
         }
-        inFlight[key] = task
+        inFlight[key] = SharedRun(task: task, listeners: onUpdate.map { [$0] } ?? [])
         return task
+    }
+
+    private func publish(_ record: ELVRecord, key: String, mintedIn minted: Int) {
+        guard minted == generation, inFlight[key]?.latest != record else { return }
+        inFlight[key]?.latest = record
+        for listener in inFlight[key]?.listeners ?? [] {
+            listener(record)
+        }
     }
 
     private func finish(key: String, mintedIn minted: Int, result: ELVPipelineRun) {
@@ -160,11 +209,7 @@ public actor ELVIngestSession {
         case .gainedSomething:
             return true
         case .completeOnly:
-            let impairedStep = run.trace.steps.contains { step in
-                guard case .produced = step.outcome else { return false }
-                return step.truncated || step.settled == false
-            }
-            return run.trace.nativeOpFailures.isEmpty && record.provenance["captureCanonical"] == nil && !impairedStep
+            return !run.needsRetry
         }
     }
 

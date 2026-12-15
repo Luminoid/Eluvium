@@ -31,11 +31,61 @@ struct ELVTrailRegionsTests {
     }
 
     @Test
+    func `shared scores require an explicit scale and avoid dates and unrelated trails`() {
+        for label in ["4.8 ★", "4,8 ⭐", "4.8 (21 reviews)", "4.8/5"] {
+            #expect(stats(share: label)?["rating"] == .rating(value: 4.8, scale: 0 ... 5))
+        }
+        for noise in ["5.6 ★", "14.8 ★", "4.8 km", "4/5/2026", "4/5", "Nearby trails\n4.8 ★", "https://example.test/?q=4.8★"] {
+            #expect(stats(share: noise)?["rating"] == nil)
+        }
+        #expect(stats(share: "Hard Rock Trail on AllTrails")?["difficulty"] == nil)
+        let leading = stats(share: "5.1 mi\nHard Rock Trail on AllTrails\nModerate · 2 h")
+        #expect(leading?["distance"] == .text("5.1 mi"))
+        #expect(leading?["difficulty"] == .text("Moderate"))
+        #expect(stats(share: "Hard Rock Trail · Easy · 2.5 mi on AllTrails")?["difficulty"] == .text("Easy"))
+        #expect(stats(share: "Hard Rock Trail on AllTrails · Moderate · 2 hours 15 minutes")?["duration"] == .text("2 hours 15 minutes"))
+    }
+
+    @Test
     func `the rendered header supplies stats when the metas are gone`() throws {
         let outputs = try #require(stats(body: "Schwabacher's Landing Trail\nEasy · 4.4 (1,097 reviews)\nLength 0.5 mi · Est. 12 min", title: "Schwabacher's Landing Trail"))
         #expect(outputs["distance"] == .text("0.5 mi"))
         #expect(outputs["difficulty"] == .text("Easy"))
         #expect(outputs["duration"] == .text("12 min"))
+    }
+
+    @Test
+    func `a repeated breadcrumb and inline stat labels retain the trail's own rating and time range`() throws {
+        let body = """
+        Beach Trail
+        Beach Trail
+        4.7
+        (2,632 reviews)
+        ·
+        Easy
+        ·
+        Nearby town
+        \(String(repeating: "navigation ", count: 10))
+        2.3 mi Length
+        157 ft Elevation gain
+        0.5–1 hr Estimated time
+        """
+        let outputs = try #require(stats(h1: "Beach Trail", body: body))
+        #expect(outputs["distance"] == .text("2.3 mi"))
+        #expect(outputs["difficulty"] == .text("Easy"))
+        #expect(outputs["duration"] == .text("0.5–1 hr"))
+        #expect(outputs["rating"] == .rating(value: 4.7, scale: 0 ... 5))
+    }
+
+    @Test
+    func `a score requires reviews beside the heading and excludes nearby trails`() {
+        for row in ["4.9", "5.9 (123)", "4.3 mi (20)", "4.7 (0 reviews)", "4.3 (2.1)", "Other Loop\n4.5 (133)"] {
+            #expect(stats(h1: "Beach Trail", body: "Beach Trail\n\(row)")?["rating"] == nil)
+        }
+        let text = "Beach Trail\nNearby trails\nOther Loop\nHard · 4.8 (240 reviews)\nLength 8.2 mi · Est. 4h"
+        #expect(stats(h1: "Beach Trail", header: text, body: text) == nil)
+        #expect(stats(h1: "Beach Trail", header: "Beach Trail\nEasy · 4.4★ (1,097 reviews)")?["rating"] == .rating(value: 4.4, scale: 0 ... 5))
+        #expect(stats(h1: "Beach Trail", body: "Beach Trail\n4,8 (33)")?["rating"] == .rating(value: 4.8, scale: 0 ... 5))
     }
 
     @Test
@@ -109,6 +159,7 @@ struct ELVTrailRegionsTests {
         Loop
         """
         let outputs = try #require(stats(h1: "Golden Eagle and Upper Ranch Loop", body: body))
+        #expect(outputs["rating"] == .rating(value: 4.7, scale: 0 ... 5))
         #expect(outputs["distance"] == .text("3.9 mi"))
         #expect(outputs["difficulty"] == .text("Moderate"))
         #expect(outputs["duration"] == .text("1.5–2hr"))
@@ -169,6 +220,10 @@ struct ELVTrailRegionsTests {
         let street = #"{"@type": "LocalBusiness", "name": "X", "geo": {"latitude": 43.76, "longitude": -110.73}, "address": {"streetAddress": "12 Main St", "addressLocality": "Moose"}}"#
         #expect(locality(jsonLD: street, region: "new-york", country: "us") == "New York, US")
         #expect(locality(region: "wyoming", country: "usa") == nil)
+        #expect(locality(region: "lisboa--6", country: "portugal") == "Lisboa, PT")
+        #expect(locality(region: "western-cape", country: "south-africa") == "Western Cape, ZA")
+        #expect(locality(region: "unknown", country: "made-up") == nil)
+        #expect(locality(region: "--6", country: "portugal") == nil)
         #expect(locality() == nil)
     }
 

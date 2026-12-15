@@ -55,13 +55,12 @@ public struct ELVRemotePackService: Sendable {
             let elapsed = ELVLogFormat.milliseconds(ContinuousClock.now - started)
             switch outcome {
             case let .updated(loaded):
-                ELVLog.notice(
-                    .remote,
-                    "Remote pack updated host=\(host) version=\(loaded.pack.packVersion) sources=\(loaded.sources.count) skipped=\(loaded.skipped.count) in \(elapsed)ms",
-                    private: "url=\(url.absoluteString)"
-                )
+                ELVLog.diagnostic(.notice,
+                                  .remote,
+                                  "Remote pack updated host=\(host) version=\(loaded.pack.packVersion) sources=\(loaded.sources.count) skipped=\(loaded.skipped.count) in \(elapsed)ms",
+                                  private: "url=\(url.absoluteString)")
             case .notModified:
-                ELVLog.info(.remote, "Remote pack not modified host=\(host) in \(elapsed)ms", private: "url=\(url.absoluteString)")
+                ELVLog.diagnostic(.info, .remote, "Remote pack not modified host=\(host) in \(elapsed)ms", private: "url=\(url.absoluteString)")
             }
             return outcome
         } catch is CancellationError {
@@ -71,13 +70,12 @@ public struct ELVRemotePackService: Sendable {
             let elapsed = ELVLogFormat.milliseconds(ContinuousClock.now - started)
             if case let .versionRollback(offered, accepted)? = error as? ELVRemotePackError {
                 // Both versions are signed pack text, so the line is public.
-                ELVLog.error(
-                    .remote,
-                    "Remote pack refused host=\(host) version=\(offered) is older than accepted=\(accepted) in \(elapsed)ms",
-                    private: "url=\(url.absoluteString)"
-                )
+                ELVLog.diagnostic(.error,
+                                  .remote,
+                                  "Remote pack refused host=\(host) version=\(offered) is older than accepted=\(accepted) in \(elapsed)ms",
+                                  private: "url=\(url.absoluteString)")
             } else {
-                ELVLog.error(.remote, "Remote pack refresh failed host=\(host) in \(elapsed)ms", private: "url=\(url.absoluteString)", error: error)
+                ELVLog.diagnostic(.error, .remote, "Remote pack refresh failed host=\(host) in \(elapsed)ms", private: "url=\(url.absoluteString)", error: error)
             }
             throw error
         }

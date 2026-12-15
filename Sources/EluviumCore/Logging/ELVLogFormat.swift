@@ -8,6 +8,24 @@
 
 import Foundation
 
+package extension ELVLog {
+    /// Send private values only in Debug builds. A log handler receives
+    /// raw details, so OSLog's private formatting alone is insufficient.
+    static func diagnostic(
+        _ level: ELVLogLevel, _ category: Category, _ message: @autoclosure () -> String,
+        private detail: @autoclosure () -> String? = nil, error: (any Error)? = nil,
+        file: String = #fileID, line: Int = #line
+    ) {
+        #if DEBUG
+            log(level, category, message(), private: detail(), error: error, file: file, line: line)
+        #else
+            guard isLogging(level) else { return }
+            let summary = error.map { " [\(describe($0).summary)]" } ?? ""
+            log(level, category, message() + summary, file: file, line: line)
+        #endif
+    }
+}
+
 package enum ELVLogFormat {
     /// The only part of a URL public log text may carry. Share tokens live
     /// in paths and query strings (a Komoot `share_token`, a Swarm `?s=`, a

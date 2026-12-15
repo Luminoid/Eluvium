@@ -114,6 +114,128 @@ struct ELVIngestSessionTests {
         return record
     }
 
+    private let progressivePack = """
+    {
+      "schemaVersion": 1, "packVersion": "progress",
+      "sources": [{
+        "id": "trail.detail", "kind": "trail",
+        "match": {"host": ["trail.example"], "path": "/trail/:slug", "priority": 100},
+        "fetch": {"mode": "composite", "steps": [
+          {"mode": "none", "fields": [{"name":"sharedName","candidates":[{"from":{"paste":"title"}}]}]},
+          {"mode": "http", "fields": [{"name":"title","candidates":[{"from":{"meta":"og:title"}}]}]},
+          {"mode": "http", "url":"https://details.example/extra", "fields": [{"name":"summary","candidates":[{"from":{"meta":"description"}}]}]}
+        ]},
+        "fields": [{"name":"sharedName","candidates":[{"from":{"paste":"title"}}]}],
+        "label": ["title","sharedName"]
+      }]
+    }
+    """
+
+    @Test
+    func `A paste publishes the shared name then page fields before the remaining request and keeps edits`() async throws {
+        let url = "https://trail.example/trail/hidden"
+        let input = try #require(ELVPastedInput.parse("Our waterfall \(url)"))
+        let stub = try SessionStubFetcher(responses: [
+            "trail.example": response(url: url, html: trailHTML),
+            "details.example": response(url: "https://details.example/extra", html: #"<meta name="description" content="Forest walk">"#),
+        ])
+        let pipeline = try ELVPipeline(pack: loadPack(progressivePack), fetcher: stub)
+        let preview = pipeline.preview(input: input)
+        #expect(preview.record.fields["label"] == .text("Our waterfall"))
+        #expect(stub.fetchCount == 0)
+        let updates = Mutex<[(Int, ELVRecord)]>([])
+        let run = await pipeline.run(input: input, userLabel: "Sunday", onUpdate: { record in
+            updates.withLock { $0.append((stub.fetchCount, record)) }
+        })
+        let readings = updates.withLock { $0 }
+        #expect(readings.map(\.0) == [0, 1])
+        #expect(readings.first?.1.fields["sharedName"] == .text("Our waterfall"))
+        #expect(readings.last?.1.fields["title"] == .text("Hidden Falls"))
+        #expect(readings.last?.1.fields["summary"] == nil)
+        #expect(readings.allSatisfy { $0.1.fields["label"] == .text("Sunday") })
+        #expect(run.record?.fields["label"] == .text("Sunday"))
+        #expect(run.record?.fields["summary"] == .text("Forest walk"))
+        #expect(!run.needsRetry)
+        #expect(stub.fetchCount == 2)
+    }
+
+    @Test
+    func `Coalesced readers receive the provisional record and subsequent fields from one shared run`() async throws {
+        let gate = FetchGate()
+        let url = "https://trail.example/trail/hidden"
+        let input = try #require(ELVPastedInput.parse("Our waterfall \(url)"))
+        let stub = try SessionStubFetcher(responses: [
+            "trail.example": response(url: url, html: trailHTML),
+            "details.example": response(url: "https://details.example/extra", html: #"<meta name="description" content="Forest walk">"#),
+        ], gate: gate)
+        let session = try ELVIngestSession(pack: loadPack(progressivePack), fetcher: stub)
+        let first = Mutex<[ELVRecord]>([])
+        let second = Mutex<[ELVRecord]>([])
+        let dismissed = Mutex<[ELVRecord]>([])
+        async let primary = session.ingest(input: input, onUpdate: { record in first.withLock { $0.append(record) } })
+        try await waitUntil { first.withLock { !$0.isEmpty } }
+        async let joined = session.ingest(input: input, onUpdate: { record in second.withLock { $0.append(record) } })
+        try await waitUntil { second.withLock { !$0.isEmpty } }
+        let cancelled = Task {
+            await session.ingest(input: input, onUpdate: { record in dismissed.withLock { $0.append(record) } })
+        }
+        try await waitUntil { dismissed.withLock { !$0.isEmpty } }
+        cancelled.cancel()
+        await gate.open()
+        let results = await [primary, joined]
+        _ = await cancelled.value
+        #expect(dismissed.withLock { $0.count } == 1)
+        let initial = first.withLock { $0 }
+        let replayed = second.withLock { $0 }
+        #expect(initial == replayed)
+        #expect(initial.map { $0.fields["label"] } == [.text("Our waterfall"), .text("Hidden Falls")])
+        #expect(results.allSatisfy { $0.record?.fields["summary"] == .text("Forest walk") })
+        #expect(stub.fetchCount == 2)
+    }
+
+    @Test
+    func `An empty page after a refusal leaves a visible provisional result that can be retried`() async throws {
+        let url = "https://trail.example/trail/hidden"
+        let input = try #require(ELVPastedInput.parse("Our waterfall \(url)"))
+        let stub = try SessionStubFetcher(responses: [
+            "trail.example": response(url: url, html: trailHTML),
+            "details.example": response(url: "https://details.example/extra", html: "<html></html>"),
+        ], failures: ["trail.example": .blocked(status: 403)])
+        let session = try ELVIngestSession(pack: loadPack(progressivePack), fetcher: stub, pinPolicy: .completeOnly)
+        let blocked = await session.ingest(input: input)
+        #expect(blocked.record?.fields["label"] == .text("Our waterfall"))
+        #expect(blocked.needsRetry)
+        stub.setFailure(nil, forHost: "trail.example")
+        let next = await session.ingest(input: input)
+        #expect(!next.trace.servedFromCache)
+        #expect(next.record?.fields["title"] == .text("Hidden Falls"))
+        #expect(!next.needsRetry)
+        #expect(await session.ingest(input: input).trace.servedFromCache)
+    }
+
+    @Test
+    func `Private input and field data only reach debug handlers even at the most verbose threshold`() async throws {
+        let url = "https://trail.example/trail/hidden?sh=private-marker"
+        let stub = try SessionStubFetcher(responses: ["trail.example": response(url: url, html: trailHTML)])
+        let pipeline = try ELVPipeline(pack: loadPack(trailPack), fetcher: stub)
+        let input = try #require(URL(string: url))
+        let entries = Mutex<[ELVLogEntry]>([])
+        let capture: @Sendable (ELVLogEntry) -> Void = { entry in entries.withLock { $0.append(entry) } }
+        await ELVLog.withScopedConfiguration(minimumLevel: .debug, handler: capture) {
+            _ = await pipeline.run(url: input)
+            ELVLog.diagnostic(.error, .fetch, "Sample failed", private: "path=private-marker", error: URLError(.badURL))
+        }
+        let logged = entries.withLock { $0 }
+        #expect(logged.contains { $0.message.contains("Resolved source=trail.page") })
+        #expect(logged.allSatisfy { !$0.message.contains("private-marker") && !$0.message.contains("Hidden Falls") })
+        #if DEBUG
+            #expect(logged.contains { $0.privateDetail?.contains("private-marker") == true })
+            #expect(logged.contains { $0.privateDetail?.contains("Hidden Falls") == true })
+        #else
+            #expect(logged.allSatisfy { $0.privateDetail == nil })
+        #endif
+    }
+
     @Test
     func `A second ingest of the same URL is served from the session cache without refetching`() async throws {
         let stub = try SessionStubFetcher(responses: ["trail.example": response(url: "https://trail.example/trail/hidden-falls", html: trailHTML)])

@@ -13,36 +13,50 @@ enum ELVGoogleMapsURL {
     /// (earlier pairs can belong to intermediate markers), or a
     /// coordinate-shaped `q` / `query` value.
     static func pinCoordinate(in url: String) -> (latitude: Double, longitude: Double)? {
-        dataCoordinate(in: url) ?? coordinatePair(inQuery: url, names: isApple(url) ? ["coordinate", "q"] : ["q", "query"])
+        if isApple(url) { return coordinatePair(inQuery: url, names: ["coordinate", "q", "ll"]) }
+        return dataCoordinate(in: url) ?? coordinatePair(inQuery: url, names: ["q", "query"])
     }
 
     /// The viewport the link was copied at: the PATH's `/@lat,lng,zoom`
     /// segment, or the map-center params (`ll` / `sll` / `center`). A search
     /// bias, never a pin.
     static func viewportCoordinate(in url: String) -> (latitude: Double, longitude: Double)? {
-        atCoordinate(in: url) ?? coordinatePair(inQuery: url, names: ["ll", "sll", "center"])
+        if isApple(url) { return coordinatePair(inQuery: url, names: ["sll", "center"]) }
+        return atCoordinate(in: url) ?? coordinatePair(inQuery: url, names: ["ll", "sll", "center"])
     }
 
     /// Place label from a `/maps/place/<segment>` path or a non-coordinate
     /// `q` / `query` value, plus-decoded.
     static func placeLabel(in url: String) -> String? {
-        if isApple(url), let components = URLComponents(string: url) {
-            for key in ["name", "q"] {
-                if let value = components.queryItems?.first(where: { $0.name == key })?.value,
-                   !value.isEmpty, commaPair(value) == nil {
-                    // Apple's name parameter is a name, not form-encoded text.
-                    return key == "name" ? value : value.replacingOccurrences(of: "+", with: " ")
-                }
-            }
+        if isApple(url) {
+            let address = appleAddress(in: url)
+            let name = queryValues(in: url, names: ["name"]).first
+            if let name = ELVPlaceNames.distinct(name, from: address), commaPair(name) == nil { return name }
+            return queryLabel(in: url, keys: ["q"], excluding: address)
         }
         let path = pathPortion(of: url)
-        let segments = path.split(separator: "/").map(String.init)
+        // An empty place segment (/place//@...) must not promote a viewport
+        // or the data blob to a place name.
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
         if let placeIndex = segments.firstIndex(of: "place"), placeIndex + 1 < segments.count {
-            return prettifyPlus(segments[placeIndex + 1])
+            let segment = segments[placeIndex + 1]
+            if !segment.isEmpty, !segment.hasPrefix("@"), !segment.hasPrefix("data=") {
+                let name = prettifyPlus(String(segment))
+                if commaPair(name) == nil { return ELVPlaceNames.distinct(name, from: nil) }
+            }
         }
-        for value in queryValues(in: url, names: ["q", "query"]) where commaPair(value) == nil {
-            let label = prettifyPlus(value)
-            if !label.isEmpty { return label }
+        return queryLabel(in: url, keys: ["q", "query"], excluding: nil)
+    }
+
+    /// Only an unescaped plus in a form-style query means a space. Decoding
+    /// queryItems and then decoding the result again loses C%2B%2B and %25.
+    private static func queryLabel(in url: String, keys: [String], excluding address: String?) -> String? {
+        guard let items = URLComponents(string: url)?.percentEncodedQueryItems else { return nil }
+        for key in keys {
+            for value in items where value.name == key {
+                guard let raw = value.value, let label = ELVPlaceNames.distinct(prettifyPlus(raw), from: address), commaPair(label) == nil else { continue }
+                return label
+            }
         }
         return nil
     }
@@ -81,12 +95,13 @@ enum ELVGoogleMapsURL {
 
     static func isApple(_ url: String) -> Bool {
         guard let parsed = URL(string: url) else { return false }
-        return parsed.scheme == "maps" || parsed.host == "maps.apple.com"
+        let host = parsed.host?.lowercased()
+        return parsed.scheme?.lowercased() == "maps" || host == "maps.apple.com" || host == "maps.apple.com.cn"
     }
 
     static func appleAddress(in url: String) -> String? {
         guard isApple(url) else { return nil }
-        return URLComponents(string: url)?.queryItems?.first(where: { $0.name == "address" })?.value
+        return ELVPlaceNames.distinct(queryValues(in: url, names: ["address"]).first, from: nil)
     }
 
     // MARK: - Path-scoped extraction
@@ -171,11 +186,31 @@ enum ELVMapsMetaClassifier {
         var rating: Double?
     }
 
+    private static let brandNames = ["Google Maps", "Google 地图", "Google 地圖", "Google マップ"]
+
     static func classify(title: String?, description: String?) -> Meta {
+        classify(titles: [title], descriptions: [description])
+    }
+
+    /// A generic Open Graph title can coexist with useful microdata or a
+    /// rendered heading. Ignore the whole generic candidate before moving on.
+    static func classify(titles: [String?], descriptions: [String?]) -> Meta {
         var meta = Meta()
-        classify(title, isTitle: true, into: &meta)
-        if let description, description.range(of: "google maps", options: .caseInsensitive) == nil {
+        for case var title? in titles {
+            title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            for brand in brandNames where title.hasSuffix(" - " + brand) {
+                title.removeLast(brand.count + 3)
+            }
+            var candidate = Meta()
+            classify(title, isTitle: true, into: &candidate)
+            guard candidate.name != nil else { continue }
+            meta = candidate
+            break
+        }
+        for case let description? in descriptions {
+            guard !description.isEmpty, !brandNames.contains(where: { description.range(of: $0, options: .caseInsensitive) != nil }) else { continue }
             classify(description, isTitle: false, into: &meta)
+            break
         }
         return meta
     }
@@ -190,6 +225,13 @@ enum ELVMapsMetaClassifier {
     /// is somewhere to eat while a "Gift shop" is somewhere to buy; shopping
     /// before attraction, so a "Shopping plaza" is a shopping stop.
     static func category(forTypeText text: String) -> String? {
+        switch text {
+        case "餐厅", "餐廳", "中餐馆", "中餐館", "咖啡店", "咖啡馆", "咖啡館", "面包店", "麵包店": return "food"
+        case "酒店", "宾馆", "賓館", "飯店", "旅館", "旅馆", "民宿": return "lodging"
+        case "百货商店", "百貨公司", "超市", "购物中心", "購物中心", "便利店", "药店", "藥局", "商店": return "shopping"
+        case "公园", "公園", "旅游景点", "旅遊景點", "博物馆", "博物館", "美术馆", "美術館": return "attraction"
+        default: break
+        }
         let tokenized = ELVTokenizedText(text)
         func containsAny(_ keywords: [String]) -> Bool {
             keywords.contains { tokenized.contains(keyword: $0) }
@@ -223,7 +265,7 @@ enum ELVMapsMetaClassifier {
             // A page with no place behind it carries the product's own
             // title ("Google Maps"), which names nothing.
             let first = segments.removeFirst()
-            if meta.name == nil, first.caseInsensitiveCompare("Google Maps") != .orderedSame { meta.name = first }
+            if meta.name == nil, !brandNames.contains(where: { first.caseInsensitiveCompare($0) == .orderedSame }) { meta.name = first }
         }
         let hasRatingContext = segments.contains { isRatingSegment($0) || isStarGlyphSegment($0) }
         for segment in segments {
@@ -234,11 +276,11 @@ enum ELVMapsMetaClassifier {
     private static func route(_ segment: String, hasRatingContext: Bool, into meta: inout Meta) {
         if isRatingSegment(segment) {
             if meta.rating == nil { meta.rating = ratingValue(segment) }
-        } else if isStarGlyphSegment(segment) {
+        } else if segment.contains("★") || segment.contains("☆") {
             return
         } else if !segment.contains(","), category(forTypeText: segment) != nil {
             if meta.typeText == nil { meta.typeText = segment }
-        } else if segment.rangeOfCharacter(from: .decimalDigits) != nil || segment.contains(",") {
+        } else if segment.rangeOfCharacter(from: .decimalDigits) != nil || segment.contains(",") || segment.contains("，") {
             if meta.address == nil { meta.address = segment }
         } else if hasRatingContext {
             if meta.typeText == nil { meta.typeText = segment }
@@ -250,9 +292,9 @@ enum ELVMapsMetaClassifier {
     // Fixed pattern compiled once: the old `range(of:)` form recompiled it
     // per meta segment.
     // swiftlint:disable:next force_try
-    private static let ratingSegmentRegex = try! NSRegularExpression(pattern: "^\\d(?:[.,]\\d)?\\s*★\\s*\\([\\d,.\\s]+\\)$")
+    private static let ratingSegmentRegex = try! NSRegularExpression(pattern: #"^\d(?:[.,]\d)?\s*★(?:\s*[(（][^()（）]{1,32}[)）])?$"#)
 
-    /// True for a numeric public-rating segment: "4.6★(3,067)", "5★(12)".
+    /// A review count is optional and may use localized punctuation.
     private static func isRatingSegment(_ segment: String) -> Bool {
         ratingSegmentRegex.firstMatch(in: segment, range: NSRange(segment.startIndex..., in: segment)) != nil
     }

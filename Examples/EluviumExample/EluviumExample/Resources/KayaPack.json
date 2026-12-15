@@ -1,23 +1,45 @@
 {
   "schemaVersion": 1,
-  "schemaMinor": 2,
-  "packVersion": "2026.08.29-kaya.1",
+  "schemaMinor": 5,
+  "packVersion": "2026.12.15-kaya.2",
   "sources": [
     {
       "id": "kaya.climb",
       "title": "KAYA",
       "kind": "climb",
       "match": { "host": ["kayaclimb.com"], "path": ["/share/climb", "/climb/:slug"], "priority": 100 },
-      "fetch": { "mode": "dom", "ua": "desktopSafari", "settle": { "signals": ["h1"] } },
+      "fetch": { "mode": "composite", "steps": [
+        {
+          "mode": "dom", "ua": "desktopSafari", "when": { "pathRegex": "^/share/climb/?$" },
+          "url": "https://kaya-app.kayaclimb.com/share/climb?climb_id={query.climb_id}",
+          "settle": { "signals": ["body:has(h1:not(:empty)) a[href*='/gym/']"], "pollSeconds": 0.5, "maxPolls": 50 }
+        },
+        {
+          "mode": "dom", "ua": "desktopSafari", "when": { "pathRegex": "^/climb/" },
+          "settle": { "signals": ["body:has(h1:not(:empty)) a[href*='/gym/']"], "pollSeconds": 0.5, "maxPolls": 50 }
+        }
+      ] },
       "fields": [
         { "name": "externalId", "candidates": [
           { "from": { "urlQuery": "climb_id" } },
           { "from": { "urlRegex": "/climb/[A-Za-z0-9-]*?([0-9]+)$" } }
         ]},
-        { "name": "title", "candidates": [{ "from": { "textRegex": "<h1>([^<]+)</h1>" }, "pipe": ["decodeEntities", "collapseWhitespace", "trim"] }] },
-        { "name": "gym", "candidates": [{ "from": { "textRegex": "/gym/[^\"]*\">([^<]+)</a>" }, "pipe": ["decodeEntities", "trim"] }] },
-        { "name": "grade", "candidates": [{ "from": { "textRegex": "<h1>[^<]*?\\b([Vv][0-9]+|5\\.[0-9]+[a-d]?)\\b" } }] },
-        { "name": "image", "candidates": [{ "from": { "textRegex": "<img src=\"(https://assets\\.plastick\\.rocks/[^\"]+)\"" }, "pipe": ["decodeEntities"], "as": "image" }] }
+        { "name": "title", "candidates": [
+          { "from": { "css": "h1", "attr": "text" }, "pipe": ["collapseWhitespace", "trim"] },
+          { "from": { "textRegex": "<h1\\b[^>]*>([^<]+)</h1>" }, "pipe": ["decodeEntities", "collapseWhitespace", "trim"] },
+          { "from": { "paste": "title" } }
+        ] },
+        { "name": "gym", "candidates": [
+          { "from": { "css": "a[href*='/gym/']", "attr": "text" }, "pipe": ["collapseWhitespace", "trim"] },
+          { "from": { "textRegex": "/gym/[^\"]*\"[^>]*>([^<]+)</a>" }, "pipe": ["decodeEntities", "trim"] }
+        ] },
+        { "name": "grade", "candidates": [{ "from": { "textRegex": "<h1\\b[^>]*>[^<]*?\\b([Vv][0-9]+|5\\.[0-9]+[a-d]?)\\b" } }] },
+        { "name": "image", "candidates": [
+          { "from": { "css": "video[poster^='https://assets.plastick.rocks/']", "attr": "@poster" }, "as": "image" },
+          { "from": { "css": "img[src^='https://assets.plastick.rocks/']:not(a img,header img,[src*='avatar'],[src*='logo'])", "attr": "@src" }, "as": "image" },
+          { "from": { "css": "img[data-src^='https://assets.plastick.rocks/']:not(a img,header img,[data-src*='avatar'],[data-src*='logo'])", "attr": "@data-src" }, "as": "image" },
+          { "from": { "css": "img[srcset^='https://assets.plastick.rocks/']:not(a img,header img,[srcset*='avatar'],[srcset*='logo'])", "attr": "@srcset" }, "pipe": [{ "split": " " }, "first"], "as": "image" }
+        ] }
       ],
       "examples": [
         { "input": "https://app.kayaclimb.com/share/climb?climb_id=2148326", "expect": { "kind": "climb", "nonEmpty": ["title", "gym"] } },

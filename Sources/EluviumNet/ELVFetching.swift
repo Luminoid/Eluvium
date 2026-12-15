@@ -44,7 +44,7 @@ extension ELVFetchFailure {
         case let refusal as ELVEgressRefusal:
             return .egressBlocked(refusal.reason)
         default:
-            ELVLog.debug(category, "Folding an unexpected error into formatDrift", error: error)
+            ELVLog.diagnostic(.debug, category, "Folding an unexpected error into formatDrift", error: error)
             return .formatDrift(ELVLog.describe(error).summary)
         }
     }

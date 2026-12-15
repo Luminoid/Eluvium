@@ -16,6 +16,10 @@ public struct ELVGeocodedAddress: Sendable, Equatable {
     /// "City, Region" for a place subtitle ("Moose, WY").
     public var localitySubtitle: String?
 
+    var countryCode: String? {
+        ELVCountry.code(for: isoCountryCode) ?? ELVCountry.code(for: country)
+    }
+
     public init(latitude: Double, longitude: Double, isoCountryCode: String? = nil, country: String? = nil, echoFields: [String?] = [], localitySubtitle: String? = nil) {
         self.latitude = latitude
         self.longitude = longitude
@@ -81,8 +85,12 @@ public enum ELVAddressAnchor {
     /// Fremont, CA): when the address tail names a country, the result must
     /// sit in that country; otherwise the result must echo an address token.
     public static func isPlausible(_ place: ELVGeocodedAddress, for address: String) -> Bool {
-        if let addressCountry = ELVCountry.code(fromAddressTail: address) {
-            return ELVCountry.code(for: place.isoCountryCode ?? place.country) == addressCountry
+        guard ELVPlaceLookupGuards.validCoordinate(place.latitude, place.longitude) else { return false }
+        // A postal abbreviation like "CA 94103" is not evidence of Canada.
+        if let last = address.split(separator: ",").last,
+           let addressCountry = ELVCountry.code(fromAddressTail: address),
+           !last.contains(where: \.isNumber) || ELVCountry.namesCountry(last.filter { !$0.isNumber }) {
+            return place.countryCode == addressCountry
         }
         return ELVPlaceLookupGuards.echoes(query: address, fields: place.echoFields)
     }

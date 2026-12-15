@@ -395,7 +395,7 @@ final class AudioPlayer {
         hasReportedFailure = true
         // The host is public-safe; the error attaches (domain and code in
         // the public text, the description in private detail).
-        LMKLogger.error("Playback failed for an episode on \(url.host ?? "-")", error: error, category: .error)
+        ParseLog.error("Playback failed for an episode on \(url.host ?? "-")", error: error)
         let title = state.title
         unloadCurrentItem()
         failurePresenter(title.map { "Couldn't play \($0)." } ?? "Couldn't play that audio.")
@@ -598,12 +598,12 @@ actor AudioSessionController {
         do {
             try session.setCategory(.playback, mode: .spokenAudio)
         } catch {
-            LMKLogger.error("Audio session category failed", error: error, category: .error)
+            ParseLog.error("Audio session category failed", error: error)
         }
         do {
             try session.setActive(true)
         } catch {
-            LMKLogger.error("Audio session activation failed", error: error, category: .error)
+            ParseLog.error("Audio session activation failed", error: error)
         }
     }
 
@@ -612,7 +612,7 @@ actor AudioSessionController {
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch {
-            LMKLogger.error("Audio session deactivation failed", error: error, category: .error)
+            ParseLog.error("Audio session deactivation failed", error: error)
         }
     }
 }

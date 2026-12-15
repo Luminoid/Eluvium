@@ -171,7 +171,7 @@ public enum ELVPackLoader {
         do {
             loaded = try decodeAndFilter(verified, capabilities: capabilities)
         } catch {
-            ELVLog.log(failureLevel, .pack, "Pack load failed bytes=\(verified.data.count)", error: error)
+            ELVLog.diagnostic(failureLevel, .pack, "Pack load failed bytes=\(verified.data.count)", error: error)
             throw error
         }
         logLoaded(loaded)

@@ -162,20 +162,12 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         // a multi-MB DOM release while the webview itself stays pooled.
         defer {
             webView.stopLoading()
-            webView.load(URLRequest(url: Self.blankURL))
+            navigationGate.park(webView.load(URLRequest(url: Self.blankURL)))
         }
 
-        // Snapshot-blanking (the TripDays scar tissue): the pooled
-        // webview can still sit on the PREVIOUS job's page — the post-render
-        // park is fire-and-forget, and a failed load leaves the URL
-        // untouched — and surfacing that URL as a capture would land link
-        // A's canonical URL (and pin) on link B. Snapshot it, blank the page
-        // so it can't survive the load, and refuse ever to attribute the
-        // snapshot (or about:blank) to this request's capture.
+        // Snapshot before waiting for the blank page. Even if that load
+        // fails, the previous job's URL must never become this job's pin.
         let staleURL = liveURL(of: webView)
-        if let staleURL, staleURL != Self.blankURL {
-            webView.load(URLRequest(url: Self.blankURL))
-        }
         // The rescue is gated on the input URL LACKING the target data:
         // a URL already matching the predicate has nothing to capture, and
         // watching it would immediately "capture" the input itself.
@@ -187,6 +179,13 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         // Every evaluate races this same deadline, so the final extraction
         // sits inside the watchdog too, not just the poll loop.
         let deadline = start + .seconds(watchdogSeconds)
+        // A second load while the blank navigation is still being decided
+        // can cancel the park and strand the next document. Let WebKit
+        // finish it before reuse, without extending the render's deadline.
+        let parkDeadline = min(deadline, start + .seconds(1))
+        while navigationGate.isParking, ContinuousClock.now < parkDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         navigationGate.beginRender()
         var localizedRequest = URLRequest(url: ELVRequestLocalization.url(request.url), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: watchdogSeconds)
         localizedRequest.setValue(ELVRequestLocalization.language, forHTTPHeaderField: "Accept-Language")
@@ -322,12 +321,11 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         let finalURL = webView.url ?? request.url
         let loadError = navigationGate.loadError.map { ELVLog.describe($0).summary }
         let elapsed = ELVLogFormat.milliseconds(ContinuousClock.now - start)
-        ELVLog.debug(
-            .render,
-            "Render host=\(ELVLogFormat.host(request.url)) settled=\(settled) captured=\(canonicalURL != nil) bytes=\(html.utf8.count) css=\(cssResults.count) "
-                + "load=\(loadError ?? "ok") evaluate=\(extractionError ?? "ok") in \(elapsed)ms",
-            private: "final=\(finalURL.absoluteString)"
-        )
+        ELVLog.diagnostic(.debug,
+                          .render,
+                          "Render host=\(ELVLogFormat.host(request.url)) settled=\(settled) captured=\(canonicalURL != nil) bytes=\(html.utf8.count) css=\(cssResults.count) "
+                              + "load=\(loadError ?? "ok") evaluate=\(extractionError ?? "ok") in \(elapsed)ms",
+                          private: "final=\(finalURL.absoluteString)")
 
         return ELVDOMResult(
             finalURL: finalURL,
@@ -401,8 +399,26 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         /// `loadError` rather than dropped with the flag.
         private(set) var loadError: (any Error)?
         private var expected: WKNavigation?
+        private var parking: WKNavigation?
+
+        var isParking: Bool { parking != nil }
+
+        func park(_ navigation: WKNavigation?) {
+            parking = navigation
+        }
+
+        private func finishedParking(_ navigation: WKNavigation?) -> Bool {
+            guard let parking, navigation === parking else { return false }
+            self.parking = nil
+            return true
+        }
+
+        func webView(_: WKWebView, didFinish navigation: WKNavigation!) {
+            _ = finishedParking(navigation)
+        }
 
         func beginRender() {
+            parking = nil
             mainFrameRefusal = nil
             committed = false
             loadFailed = false
@@ -425,13 +441,13 @@ public final class ELVWebViewRenderer: NSObject, ELVDOMRendering {
         }
 
         func webView(_: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-            guard isExpected(navigation) else { return }
+            guard !finishedParking(navigation), isExpected(navigation) else { return }
             loadFailed = true
             loadError = error
         }
 
         func webView(_: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-            guard isExpected(navigation), !committed else { return }
+            guard !finishedParking(navigation), isExpected(navigation), !committed else { return }
             loadFailed = true
             loadError = error
         }

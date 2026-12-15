@@ -131,8 +131,11 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
     public var referer: String?
     /// Archive format (`csv`, `json`, `jsJson`) when `mode` is `archive`.
     public var format: String?
-    /// Escalation trigger; a step without one always runs (first step).
+    /// Escalation trigger for this step.
     public var when: ELVEscalationTrigger?
+    /// A response that rules out this retry, even if the previous step
+    /// failed before extracting fields. Absent on older plans.
+    public var skipOnStatus: [Int]
     /// `http` mode: the id of an embedded `<script id="…"
     /// type="application/json">` island (Next.js-style server data) whose
     /// body is promoted into the document's JSON, so ordinary `json` fields
@@ -170,6 +173,7 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
         referer: String? = nil,
         format: String? = nil,
         when: ELVEscalationTrigger? = nil,
+        skipOnStatus: [Int] = [],
         jsonIsland: String? = nil,
         maxBytes: Int? = nil,
         fields: [ELVFieldSpec]? = nil,
@@ -184,6 +188,7 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
         self.referer = referer
         self.format = format
         self.when = when
+        self.skipOnStatus = skipOnStatus
         self.jsonIsland = jsonIsland
         self.maxBytes = maxBytes
         self.fields = fields
@@ -194,7 +199,7 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case mode, ua, url, referer, format, when, jsonIsland, maxBytes, fields, collections, settle, captureCanonical, regions
+        case mode, ua, url, referer, format, when, skipOnStatus, jsonIsland, maxBytes, fields, collections, settle, captureCanonical, regions
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +210,7 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
         referer = try container.decodeIfPresent(String.self, forKey: .referer)
         format = try container.decodeIfPresent(String.self, forKey: .format)
         when = try container.decodeIfPresent(ELVEscalationTrigger.self, forKey: .when)
+        skipOnStatus = try container.elvIntList(forKey: .skipOnStatus)
         jsonIsland = try container.decodeIfPresent(String.self, forKey: .jsonIsland)
         maxBytes = try Self.clampedMaxBytes(container.decodeIfPresent(Int.self, forKey: .maxBytes))
         // Absent vs present-empty is meaningful for scoped fields ([] means
@@ -227,6 +233,7 @@ public struct ELVFetchStep: Sendable, Decodable, Equatable {
     /// preview share, so a preview's "a fetch would run" never disagrees
     /// with the run.
     public func permits(url: URL, didProduce: Bool, lastStatus: Int, extracted: [String: ELVValue], brand: String? = nil) -> Bool {
+        if lastStatus > 0, skipOnStatus.contains(lastStatus) { return false }
         guard let trigger = when else { return true }
         if trigger.ref != nil { return false }
         guard trigger.urlPermits(url) else { return false }
@@ -336,7 +343,7 @@ public struct ELVFetchPlan: Sendable, Decodable, Equatable {
     /// transport is an authoring error, never a silent skip.
     public var gatingModes: Set<String> {
         let gating = resolvedSteps.enumerated().filter { index, step in
-            index == 0 || step.when == nil || step.mode == ELVFetchModes.unsupported
+            index == 0 || (step.when == nil && step.skipOnStatus.isEmpty) || step.mode == ELVFetchModes.unsupported
         }.map(\.element.mode)
         return Set(gating).subtracting([ELVFetchModes.none])
     }

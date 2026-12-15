@@ -7,7 +7,8 @@ import Foundation
 enum FailureCopy {
     static func message(for failure: ELVFetchFailure) -> String {
         switch failure {
-        case let .blocked(status): "The site blocked the request (HTTP \(status)), and escalating to a real browser render did not get through either."
+        case .blocked(status: 429): "The site is limiting requests (HTTP 429). Try again later."
+        case let .blocked(status): "The site blocked the request (HTTP \(status))."
         case let .httpError(status): "The server returned HTTP \(status)."
         case let .transport(code): "The connection failed before the server responded (network error \(code))."
         case .unauthenticated: "That resource needs you to be signed in."
@@ -28,6 +29,32 @@ enum FailureCopy {
         case .noRows: "No importable rows were found in that file."
         case let .tooLarge(limit): "That file is larger than the \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file)) import limit."
         }
+    }
+
+    /// A URL can produce a useful record even when the provider refuses
+    /// the detail page. Ignore declined steps and successful recoveries.
+    static func partialResult(_ trace: ELVRunTrace) -> String? {
+        for step in trace.steps.reversed() where !step.notes.contains("local place name") {
+            switch step.outcome {
+            case .produced where step.settled == false:
+                return "The page did not finish loading. Showing the available details."
+            case .produced where step.truncated:
+                return "The page exceeded the size limit. Showing the available details."
+            case .produced where (step.extracted ?? 0) > 0: return nil
+            case let .failed(failure):
+                let reason: String
+                switch failure {
+                case .blocked, .httpError, .timeout, .offline, .transport, .unauthenticated: reason = message(for: failure)
+                case let .formatDrift(detail) where detail.contains("identity changed"):
+                    reason = "The page identified a different place."
+                case .egressBlocked: reason = "The page could not be opened safely."
+                default: return nil
+                }
+                return "\(reason) Showing the available details."
+            default: continue
+            }
+        }
+        return nil
     }
 
     /// The shared no-match line for a resolve that found no source.

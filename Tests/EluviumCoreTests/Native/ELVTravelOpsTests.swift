@@ -103,6 +103,15 @@ struct ELVCountryNamesTests {
 
 @Suite("Maps meta classification")
 struct ELVMapsMetaClassifierTests {
+    @Test(arguments: ["4.5★", "4,5 ★ (1,205)", "4.5★（125 条评价）"])
+    func `a rating cannot displace a street address`(rating: String) {
+        let meta = ELVMapsMetaClassifier.classify(title: "百货大楼 · \(rating) · 百货商店", description: "南京东路 100 号，上海")
+        #expect(meta.address == "南京东路 100 号，上海")
+        #expect(meta.rating == 4.5)
+        #expect(meta.typeText == "百货商店")
+        #expect(ELVMapsMetaClassifier.classify(title: "Google 地图", description: nil).name == nil)
+    }
+
     @Test
     func `Segments route by shape across serving variants, not position`() {
         // Variant: address in the title, glyph stars + type in the description.

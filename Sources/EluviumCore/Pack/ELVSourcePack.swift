@@ -109,12 +109,26 @@ public struct ELVExample: Sendable, Decodable, Equatable {
     /// `tracks`. Fields alone cannot say a collection driver still finds
     /// its rows.
     public var expectedNonEmptyCollections: [String]
+    /// Some metadata depends on platform lookup availability. A missing
+    /// value is fine, but a conflicting one is a failed example.
+    public var expectedTextIfPresent: [String: String]
+    /// Fields the input must leave unset, including dates omitted from a share.
+    public var expectedAbsent: [String]
 
-    public init(input: String, expectedKind: String? = nil, expectedNonEmpty: [String] = [], expectedNonEmptyCollections: [String] = []) {
+    public init(
+        input: String,
+        expectedKind: String? = nil,
+        expectedNonEmpty: [String] = [],
+        expectedNonEmptyCollections: [String] = [],
+        expectedTextIfPresent: [String: String] = [:],
+        expectedAbsent: [String] = []
+    ) {
         self.input = input
         self.expectedKind = expectedKind
         self.expectedNonEmpty = expectedNonEmpty
         self.expectedNonEmptyCollections = expectedNonEmptyCollections
+        self.expectedTextIfPresent = expectedTextIfPresent
+        self.expectedAbsent = expectedAbsent
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -126,6 +140,8 @@ public struct ELVExample: Sendable, Decodable, Equatable {
         case kind
         case nonEmpty
         case nonEmptyCollections
+        case textIfPresent
+        case absent
     }
 
     public init(from decoder: Decoder) throws {
@@ -135,10 +151,14 @@ public struct ELVExample: Sendable, Decodable, Equatable {
             expectedKind = try expect.decodeIfPresent(String.self, forKey: .kind)
             expectedNonEmpty = try expect.elvStringList(forKey: .nonEmpty)
             expectedNonEmptyCollections = try expect.elvStringList(forKey: .nonEmptyCollections)
+            expectedTextIfPresent = try expect.decodeIfPresent([String: String].self, forKey: .textIfPresent) ?? [:]
+            expectedAbsent = try expect.elvStringList(forKey: .absent)
         } else {
             expectedKind = nil
             expectedNonEmpty = []
             expectedNonEmptyCollections = []
+            expectedTextIfPresent = [:]
+            expectedAbsent = []
         }
     }
 
@@ -171,6 +191,13 @@ public struct ELVExample: Sendable, Decodable, Equatable {
             if value.isEmpty {
                 unmet.append("non-empty \(key) (empty)")
             }
+        }
+        for key in expectedAbsent where record.fields[key] != nil || (key == "externalId" && record.externalId?.hasPrefix("url:") == false) {
+            unmet.append("unexpected field \(key)")
+        }
+        for key in expectedTextIfPresent.keys.sorted() {
+            guard let actual = record.fields[key], let expected = expectedTextIfPresent[key] else { continue }
+            if actual != .text(expected) { unmet.append("unexpected value for \(key)") }
         }
         for name in expectedNonEmptyCollections {
             guard let children = record.collections[name] else {

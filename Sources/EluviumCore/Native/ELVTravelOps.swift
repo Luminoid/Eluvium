@@ -9,10 +9,27 @@ import Foundation
 /// place-node ops live in `ELVProductOps.swift`.
 extension ELVNativeOps {
     static func registerTravelOps() {
+        registerTravelPageOps()
         registerMapsOps()
         registerTrailOps()
         registerTrailOpsV3()
         registerFlightOps()
+        // Last candidate after the explicit checkout keys. The shared
+        // lodging fragment also runs on sites where "los" has no meaning.
+        register("lodging.agodaCheckOut", version: 1) { _, context in
+            guard case let .date(checkIn, _)? = context.fields["checkIn"],
+                  let url = context.url, let host = url.host,
+                  ELVHostMatcher.hostMatchesBrand(host, brand: "agoda"),
+                  let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+            let lengths = items.filter { $0.name == "los" }
+            guard lengths.count == 1, let value = lengths.first?.value,
+                  value.utf8.count <= 3, value.utf8.allSatisfy({ (48 ... 57).contains($0) }),
+                  let nights = Int(value), (1 ... 366).contains(nights) else { return nil }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .gmt
+            guard let end = calendar.date(byAdding: .day, value: nights, to: checkIn) else { return nil }
+            return ["checkOut": .date(end, precision: .day)]
+        }
     }
 
     private static func registerFlightOps() {
@@ -77,15 +94,25 @@ extension ELVNativeOps {
             return outputs.isEmpty ? nil : outputs
         }
         register("maps.splitPlaceLabel", version: 1) { input, context in
-            let raw = input["label"] ?? (input["url"] ?? context.url?.absoluteString).flatMap(ELVGoogleMapsURL.placeLabel(in:))
-            guard let raw, !raw.isEmpty else { return nil }
             let url = input["url"] ?? context.url?.absoluteString ?? ""
-            let (name, locality) = ELVGoogleMapsURL.isApple(url) && URLComponents(string: url)?.queryItems?.contains(where: { $0.name == "name" }) == true
-                ? (raw, ELVGoogleMapsURL.appleAddress(in: url))
-                : ELVGoogleMapsURL.splitPlaceLabel(raw)
-            var outputs: [String: ELVValue] = ["name": .text(name)]
-            if let locality { outputs["locality"] = .text(locality) }
+            let apple = ELVGoogleMapsURL.isApple(url)
+            let address = ELVGoogleMapsURL.appleAddress(in: url)
+            var outputs: [String: ELVValue] = [:]
+            if let address { outputs["address"] = .text(address) }
+            guard let raw = input["label"] ?? ELVGoogleMapsURL.placeLabel(in: url), !raw.isEmpty else { return outputs.isEmpty ? nil : outputs }
+            let explicitName = apple && URLComponents(string: url)?.queryItems?.contains { $0.name == "name" && $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) == raw } == true
+            let (name, locality) = explicitName ? (raw, nil) : ELVGoogleMapsURL.splitPlaceLabel(raw)
+            if let name = ELVPlaceNames.distinct(name, from: address) {
+                outputs["name"] = .text(name)
+                if explicitName || URL(string: url)?.path.contains("/place/") == true || ELVGoogleMapsURL.pinCoordinate(in: url) != nil {
+                    outputs["sharedName"] = .text(name)
+                }
+            }
+            if let locality = ELVPlaceNames.distinct(locality, from: address) { outputs["locality"] = .text(locality) }
             return outputs
+        }
+        register("maps.applePage", version: 1) { _, context in
+            ELVMapPage.appleFields(in: context)
         }
         register("place.littleEndianLabel", version: 1) { input, context in
             // Falls back to the share page's title metas — the same label
@@ -95,22 +122,7 @@ extension ELVNativeOps {
             return ["label": .text(ELVGoogleMapsURL.littleEndianLabel(label))]
         }
         register("maps.classifyMetaSegments", version: 1) { input, context in
-            let metas = context.document.metas
-            let title = input["title"] ?? metas["og:title"] ?? context.document.title
-            let description = input["description"] ?? metas["og:description"] ?? metas["description"]
-            let meta = ELVMapsMetaClassifier.classify(title: title, description: description)
-            var outputs: [String: ELVValue] = [:]
-            if let name = meta.name { outputs["name"] = .text(name) }
-            if let address = meta.address { outputs["address"] = .text(address) }
-            if let locality = meta.locality { outputs["locality"] = .text(locality) }
-            if let type = meta.typeText {
-                outputs["type"] = .text(type)
-                if let category = ELVMapsMetaClassifier.category(forTypeText: type) {
-                    outputs["category"] = .text(category)
-                }
-            }
-            if let rating = meta.rating { outputs["rating"] = .rating(value: rating, scale: 0 ... 5) }
-            return outputs.isEmpty ? nil : outputs
+            ELVMapPage.googleFields(in: context, input: input)
         }
     }
 
@@ -143,10 +155,10 @@ extension ELVNativeOps {
     /// `trail.statsFromText@3`, the page-region ladder: lenient share text
     /// (`text`, typically `$paste.text`) wins per field, then the page
     /// sources `ELVTrailStats.pageSources` ranks (anchored header, anchored
-    /// body, template prose, og, meta). `sources` names, comma-joined, the
+    /// body, template prose, JSON-LD, og, meta). `sources` names, comma-joined, the
     /// sources that contributed, so a wrong stat is attributable. Raw
-    /// document text never contributes: an http document offers only its
-    /// metas, and a dom step offers its declared `regions`.
+    /// document text never contributes. A rendered rating can fill in when
+    /// the structured place node has no aggregate of its own.
     private static func registerTrailOpsV3() {
         register("trail.statsFromText", version: 3) { input, context in
             var merged: ELVTrailStats?
@@ -158,11 +170,17 @@ extension ELVNativeOps {
                 merged = next
             }
             fold("share", input["text"].flatMap(ELVTrailStats.parse(fromText:)))
-            for source in ELVTrailStats.pageSources(in: context.document) {
+            let node = ELVJSONLDPlaceNode.best(in: context.document.jsonLDNodes)?.raw
+            for source in ELVTrailStats.pageSources(in: context.document, node: node) {
                 fold(source.tag, source.stats)
             }
-            guard let merged, merged.hasAny else { return nil }
-            var outputs: [String: ELVValue] = ["sources": .text(sources.joined(separator: ","))]
+            var outputs: [String: ELVValue] = [:]
+            if node.flatMap(ELVJSONLDPlaceNode.rating(from:)) == nil,
+               let score = ELVTrailStats.renderedRating(in: context.document) ?? input["text"].flatMap(ELVTrailStats.sharedRating(in:)) {
+                outputs["rating"] = .rating(value: score, scale: 0 ... 5)
+            }
+            guard let merged, merged.hasAny else { return outputs.isEmpty ? nil : outputs }
+            outputs["sources"] = .text(sources.joined(separator: ","))
             if let distance = merged.distance { outputs["distance"] = .text(distance) }
             if let difficulty = merged.difficulty { outputs["difficulty"] = .text(difficulty) }
             if let duration = merged.duration { outputs["duration"] = .text(duration) }
@@ -176,7 +194,7 @@ extension ELVNativeOps {
         // editor's "…reserve near Monterey." while the node keeps the
         // template), then the node's digit-free postal address (a
         // street-bearing address is not a locality), then the URL path's
-        // region seed ("Wyoming, US" from `region` + a two-letter `country`).
+        // region seed ("Wyoming, US" or "Lisboa, PT" from a country code or name).
         register("trail.locality", version: 1) { input, context in
             let document = context.document
             let node = ELVJSONLDPlaceNode.best(in: document.jsonLDNodes)?.raw
@@ -190,14 +208,17 @@ extension ELVNativeOps {
                address.rangeOfCharacter(from: .decimalDigits) == nil {
                 return ["locality": .text(address)]
             }
-            if let region = input["region"], let country = input["country"], country.count == 2, country.allSatisfy(\.isLetter) {
-                let name = region.split(whereSeparator: { $0 == "-" || $0 == "_" })
-                    .map { $0.prefix(1).uppercased() + $0.dropFirst() }
-                    .joined(separator: " ")
-                guard !name.isEmpty else { return nil }
-                return ["locality": .text("\(name), \(country.uppercased())")]
-            }
-            return nil
+            guard let rawRegion = input["region"], let country = input["country"]?.replacingOccurrences(of: "-", with: " "),
+                  let code = ELVCountry.code(for: country),
+                  country.count == 2 || Locale(identifier: "en_US").localizedString(forRegionCode: code)?.lowercased() == country.lowercased()
+            else { return nil }
+            // Trail regions can end in a numeric disambiguator, e.g. lisboa--6.
+            let region = rawRegion.replacing(/--[0-9]+$/, with: "")
+            let name = region.split(whereSeparator: { $0 == "-" || $0 == "_" })
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+            guard name.contains(where: \.isLetter) else { return nil }
+            return ["locality": .text("\(name), \(code)")]
         }
     }
 
