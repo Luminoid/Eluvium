@@ -31,7 +31,7 @@ buildServer.json
 *.profdata
 *.log
 
-# Claude Code (project guides stay local)
+# Claude Code
 .claude/
 
 # Pack-signing keys (`eluvium keygen` writes them outside the repo by default)
