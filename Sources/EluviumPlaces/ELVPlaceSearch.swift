@@ -77,6 +77,12 @@ protocol ELVIdentifiedPlaceSearching: ELVPlaceSearching {
     func identified(_ id: String) async throws -> ELVGeocodedPlace?
 }
 
+/// Reverse geocoding can request a specific locale. A result may be a
+/// street or a neighboring POI, so the resolver must verify its identifier.
+protocol ELVLocalizedPlaceSearching: ELVPlaceSearching {
+    func localizedPlaces(at pin: ELVAnchorLadder.Point, language: String) async throws -> [ELVGeocodedPlace]
+}
+
 /// A place lookup that outran its deadline (`place.mapKitLookup`).
 /// `MKLocalSearch.start`-based backends cannot be cancelled reliably, so on
 /// expiry the search is abandoned, not awaited; the enrichment layer's catch
@@ -266,7 +272,7 @@ public enum ELVPlaceLookupGuards {
 }
 
 /// The MapKit backend: MKLocalSearch with the anchor as a region bias.
-public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceSearching {
+public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceSearching, ELVLocalizedPlaceSearching {
     /// Keep system I/O separate from request construction and error handling.
     var searchItems: @Sendable (MKLocalSearch.Request) async throws -> [MKMapItem] = { request in
         try await MKLocalSearch(request: request).start().mapItems
@@ -321,6 +327,13 @@ public struct ELVMapKitPlaceSearch: ELVNearbyPlaceSearching, ELVIdentifiedPlaceS
         guard let identifier = MKMapItem.Identifier(rawValue: id) else { return nil }
         let item = try await MKMapItemRequest(mapItemIdentifier: identifier).mapItem
         return Self.place(from: item)
+    }
+
+    func localizedPlaces(at pin: ELVAnchorLadder.Point, language: String) async throws -> [ELVGeocodedPlace] {
+        guard #available(iOS 26, macOS 26, macCatalyst 26, *),
+              let request = MKReverseGeocodingRequest(location: CLLocation(latitude: pin.latitude, longitude: pin.longitude)) else { return [] }
+        request.preferredLocale = Locale(identifier: language)
+        return try await request.mapItems.compactMap(Self.place)
     }
 
     private static func place(from item: MKMapItem) -> ELVGeocodedPlace? {
@@ -535,6 +548,18 @@ public struct ELVPlaceResolver: Sendable {
         }
         guard let place = results.first, place.placeID == id, ELVPlaceLookupGuards.validCoordinate(place.latitude, place.longitude) else { return nil }
         return place
+    }
+
+    func localizedName(for id: String, at pin: ELVAnchorLadder.Point, language: String) async throws -> String? {
+        guard let backend = searcher as? any ELVLocalizedPlaceSearching,
+              ELVPlaceLookupGuards.validCoordinate(pin.latitude, pin.longitude) else { return nil }
+        let results = try await boundedSearch(until: .now.advanced(by: .seconds(timeoutSeconds))) {
+            try await backend.localizedPlaces(at: pin, language: language)
+        }
+        return results.first { place in
+            place.placeID == id && ELVPlaceLookupGuards.validCoordinate(place.latitude, place.longitude)
+                && ELVPlaceMatcher.distanceMeters(fromLatitude: pin.latitude, longitude: pin.longitude, toLatitude: place.latitude, longitude: place.longitude) <= 100
+        }?.name
     }
 
     // MARK: - Deadline race

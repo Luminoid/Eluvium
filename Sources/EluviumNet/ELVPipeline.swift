@@ -567,6 +567,7 @@ public struct ELVPipeline: Sendable {
         if let namePage, ![403, 429].contains(lastStatus) {
             let index = (trace.steps.last?.index ?? (steps.count - 1)) + 1
             await enrichPlaceName(in: &record, source: source, url: canonicalURL, step: namePage, index: index, onUpdate: onUpdate, trace: &trace)
+            await fillLocalAppleName(in: &record, source: source, url: canonicalURL, trace: &trace)
         }
         if Task.isCancelled { return .failed(Self.cancelledMarker, sourceId: source.id) }
         if let capture = timedOutCapture {
@@ -719,6 +720,48 @@ public struct ELVPipeline: Sendable {
                   ELVPlaceNames.distinct(name, from: ELVPlaceNames.text(record.fields["label"])) != nil else { return }
             record.fields["originalPlaceName"] = .text(name)
             record.provenance["originalPlaceName"] = alternate.provenance[field]
+            entry.extracted = 1
+        } catch is CancellationError {
+            entry.outcome = .cancelled
+        } catch {
+            entry.outcome = .failed(.folding(error))
+        }
+    }
+
+    /// A regional Apple card can repeat the same spelling in both languages.
+    /// Ask the registered Places backend for just the missing name.
+    private func fillLocalAppleName(in record: inout ELVRecord, source: ELVSource, url: URL, trace: inout ELVRunTrace) async {
+        let reference = "place.localizedAppleName@1"
+        guard source.id == "applemaps.place.mapkit", record.fields["originalPlaceName"] == nil,
+              !Task.isCancelled, ![403, 429].contains(trace.steps.last?.status),
+              record.fields["geo"] != nil, let country = ELVPlaceNames.text(record.fields["placeCountryCode"]),
+              record.fields["mapKitPlaceID"] != nil || ELVRequestLocalization.appleLookupID(url) != nil,
+              let primary = ELVPlaceNames.text(record.fields["metaName"]) ?? ELVPlaceNames.text(record.fields["mapKitName"]),
+              !ELVLabelResolver.isWeak(primary, brand: source.title),
+              let language = ELVPlaceNames.localLanguage(countryCode: country),
+              let lookup = ELVNativeOps.lookupAsync(reference) else { return }
+        // Even the Chinese app can get an English-only card. Avoid another
+        // lookup when the card already contains the local script.
+        if language.hasPrefix("zh") {
+            guard !primary.contains(#/\p{Han}/#) else { return }
+        } else if ELVPlaceNames.alternateLanguage(for: record.fields, url: url) == nil {
+            return
+        }
+        let started = ContinuousClock.now
+        var entry = ELVStepTrace(sourceId: source.id, index: (trace.steps.last?.index ?? 0) + 1, mode: "native", notes: ["local place name"])
+        defer {
+            entry.duration = ContinuousClock.now - started
+            trace.steps.append(entry)
+        }
+        do {
+            let result = try await lookup(["language": language], ELVExtractionContext(url: url, fields: record.fields))
+            entry.outcome = .produced
+            entry.extracted = 0
+            guard let name = ELVPlaceNames.distinct(ELVPlaceNames.text(result?["name"]), from: primary),
+                  !ELVLabelResolver.isWeak(name, brand: source.title),
+                  ["label", "address", "locality"].allSatisfy({ ELVPlaceNames.distinct(name, from: ELVPlaceNames.text(record.fields[$0])) != nil }) else { return }
+            record.fields["originalPlaceName"] = .text(name)
+            record.provenance["originalPlaceName"] = ELVProvenance(origin: "native:\(reference)")
             entry.extracted = 1
         } catch is CancellationError {
             entry.outcome = .cancelled

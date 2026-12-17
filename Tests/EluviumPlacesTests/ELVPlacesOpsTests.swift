@@ -1,5 +1,6 @@
 import EluviumCatalog
 import EluviumCore
+import EluviumNet
 import Foundation
 import Testing
 @testable import EluviumPlaces
@@ -88,6 +89,99 @@ struct ELVPlacesOpsTests {
     }
 
     // MARK: - The starter pack's mapkit place flow
+
+    private struct ParkCard: ELVFetching {
+        var localName = "Expo Culture Park"
+
+        func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
+            #expect(url.query == "place-id=I123")
+            let name = ELVRequestLocalization.language == "zh-Hans" ? localName : "Expo Culture Park"
+            let card = #"{"placeId":"I123","name":"\#(name)","location":{"latitude":31.179629,"longitude":121.477068}}"#
+            let body = #"<script id="shell-props">{"initialState":{"cards":[{"opts":{"placeRefinement":\#(card)}}]}}</script>"#
+            return ELVFetchResponse(finalURL: url, status: 200, data: Data(body.utf8), bodyText: body, truncated: false)
+        }
+    }
+
+    private actor ParkSearch: ELVLocalizedPlaceSearching {
+        let localID: String?
+        let latitude: Double
+        private(set) var languages: [String] = []
+
+        init(localID: String? = "I123", latitude: Double = 31.179629) {
+            self.localID = localID
+            self.latitude = latitude
+        }
+
+        func search(_: String, near _: ELVAnchorLadder.Point?, radiusMeters _: Double) async throws -> [ELVGeocodedPlace] {
+            var park = ELVGeocodedPlace(name: "Expo Culture Park", latitude: 31.179629, longitude: 121.477068, address: "Jikun Road No.100", category: "Park", isoCountryCode: "CN")
+            park.placeID = "I123"
+            return [park]
+        }
+
+        func localizedPlaces(at pin: ELVAnchorLadder.Point, language: String) async throws -> [ELVGeocodedPlace] {
+            languages.append(language)
+            #expect(pin == ELVAnchorLadder.Point(latitude: 31.179641, longitude: 121.477081))
+            var park = ELVGeocodedPlace(name: "世博文化公园", latitude: latitude, longitude: 121.477068, address: "济坤路100号")
+            park.placeID = localID
+            return [park]
+        }
+    }
+
+    private func parkRecord(using search: ParkSearch, card: ParkCard = ParkCard(), language: String = "en") async throws -> ELVRecord {
+        ELVPlacesOps.register(searcher: search)
+        let (_, pack) = try starterSource("applemaps.place.mapkit")
+        let url = try #require(URL(string: "https://maps.apple.com/place?coordinate=31.179641,121.477081&name=Expo%20Culture%20Park&map=explore"))
+        let pipeline = ELVPipeline(pack: pack, fetcher: card)
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue(language) { await pipeline.run(url: url) }
+        let record = try #require(run.record)
+        #expect(record.sourceURL == url)
+        #expect(record.fields["label"] == .text("Expo Culture Park"))
+        #expect(record.fields["geo"] == .geo(latitude: 31.179641, longitude: 121.477081))
+        #expect(record.fields["address"] == .text("Jikun Road No.100"))
+        return record
+    }
+
+    @Test(arguments: ["en", "zh-Hans"])
+    func `An Apple card echoing the shared name can use the same park's local MapKit name`(language: String) async throws {
+        let search = ParkSearch()
+        let record = try await parkRecord(using: search, language: language)
+        #expect(await search.languages == ["zh-Hans"])
+        #expect(record.fields["originalPlaceName"] == .text("世博文化公园"))
+        #expect(record.provenance["originalPlaceName"]?.origin == "native:place.localizedAppleName@1")
+    }
+
+    @Test
+    func `A nearby attraction, unidentified result or distant pin cannot supply the park name`() async throws {
+        for search in [ParkSearch(localID: "I999"), ParkSearch(localID: nil), ParkSearch(latitude: 31.19)] {
+            let record = try await parkRecord(using: search)
+            #expect(await search.languages == ["zh-Hans"])
+            #expect(record.fields["originalPlaceName"] == nil)
+        }
+    }
+
+    @Test
+    func `A localized Apple card needs no reverse lookup`() async throws {
+        let search = ParkSearch()
+        let record = try await parkRecord(using: search, card: ParkCard(localName: "世博文化公园"))
+        #expect(record.fields["originalPlaceName"] == .text("世博文化公园"))
+        #expect(await search.languages.isEmpty)
+    }
+
+    @Test
+    func `An unverified pin or conflicting card ID cannot trigger a native name lookup`() async throws {
+        let search = ParkSearch()
+        ELVPlacesOps.register(searcher: search)
+        let lookup = try #require(ELVNativeOps.lookupAsync("place.localizedAppleName@1"))
+        let shared = try #require(URL(string: "https://maps.apple.com/place?coordinate=31.179641,121.477081&name=Expo%20Culture%20Park"))
+        var context = ELVExtractionContext(url: shared, fields: ["geo": .geo(latitude: 31.179641, longitude: 121.477081)])
+        let unverified = try await lookup(["language": "zh-Hans"], context)
+        #expect(unverified == nil)
+        context.url = try #require(URL(string: "https://maps.apple.com/place?place-id=I999"))
+        context.fields["mapKitPlaceID"] = .text("I123")
+        let conflicting = try await lookup(["language": "zh-Hans"], context)
+        #expect(conflicting == nil)
+        #expect(await search.languages.isEmpty)
+    }
 
     private actor IdentifiedSearch: ELVIdentifiedPlaceSearching {
         private(set) var requests: [String] = []

@@ -151,6 +151,7 @@ struct ELVPipelineComputedParamTests {
         var redirectedID = "I123"
         var cardID = "I123"
         var alternatePinConflict = false
+        var addressTail = "Tokyo, Japan"
 
         func fetch(_ url: URL, persona _: ELVUAPersona, referer _: URL?, accept _: String?, budget _: ELVFetchBudget) async throws -> ELVFetchResponse {
             #expect(url.query == "place-id=I123")
@@ -161,7 +162,7 @@ struct ELVPipelineComputedParamTests {
             let latitude = alternatePinConflict && local ? 30.0 : 35.6586
             let value = #"""
             {"placeId":"\#(cardID)","name":"\#(name)","location":{"latitude":\#(latitude),"longitude":139.7454},
-             "formattedAddressLines":["4 Chome","Tokyo, Japan"],"image":["https://maps.apple.com/staticmap","https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/\#(photo).jpg"]}
+             "formattedAddressLines":["4 Chome","\#(addressTail)"],"image":["https://maps.apple.com/staticmap","https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/\#(photo).jpg"]}
             """#
             let cards = [["opts": ["placeRefinement": value]]]
             let island = try JSONSerialization.data(withJSONObject: ["initialState": ["cards": cards]])
@@ -175,20 +176,30 @@ struct ELVPipelineComputedParamTests {
         }
     }
 
-    @Test
-    func `An ID-only Apple card keeps its original URL and adds the provider pin photo address and two names`() async throws {
+    @Test(arguments: ["Tokyo, Japan", "Tokyo, Japan 100-0001", "Tokyo, Japan 1000001"])
+    func `An ID-only Apple card keeps its original URL and adds the provider pin photo address and two names`(addressTail: String) async throws {
         let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
-        let pipeline = try starterPipeline(fetcher: AppleCardFetcher())
+        let pipeline = try starterPipeline(fetcher: AppleCardFetcher(addressTail: addressTail))
         let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
         let record = try #require(run.record)
         #expect(record.sourceURL == url)
         #expect(record.fields["label"] == .text("Tokyo Tower"))
         #expect(record.fields["originalPlaceName"] == .text("東京タワー"))
         #expect(record.fields["geo"] == .geo(latitude: 35.6586, longitude: 139.7454))
-        #expect(record.fields["address"] == .text("4 Chome, Tokyo, Japan"))
+        #expect(record.fields["address"] == .text("4 Chome, " + addressTail))
         #expect(record.fields["placeCountryCode"] == .text("JP"))
         let photo = try #require(URL(string: "https://is1-ssl.mzstatic.com/image/thumb/PlaceSource/tower.jpg"))
         #expect(record.fields["image"] == .media(ELVMediaRef(url: photo, kind: ELVMediaRef.image)))
+    }
+
+    @Test
+    func `A two-letter region followed by a postal code cannot select a country or language`() async throws {
+        let url = try #require(URL(string: "https://maps.apple.com/place?place-id=I123"))
+        let pipeline = try starterPipeline(fetcher: AppleCardFetcher(addressTail: "San Francisco, CA 94105"))
+        let run = await ELVRequestLocalization.$requestedLanguage.withValue("en") { await pipeline.run(url: url) }
+        let record = try #require(run.record)
+        #expect(record.fields["placeCountryCode"] == nil)
+        #expect(!run.trace.steps.contains { $0.notes.contains("local place name") })
     }
 
     @Test

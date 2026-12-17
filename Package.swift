@@ -146,7 +146,7 @@ let package = Package(
         ),
         .testTarget(
             name: "EluviumPlacesTests",
-            dependencies: ["EluviumPlaces", "EluviumCatalog"],
+            dependencies: ["EluviumPlaces", "EluviumCatalog", "EluviumNet"],
             path: "Tests/EluviumPlacesTests"
         ),
         .testTarget(

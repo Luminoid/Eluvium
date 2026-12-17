@@ -60,8 +60,16 @@ public enum ELVPlaceNames {
         for key in ["address", "urlLocality", "locality"] {
             guard let address = text(fields[key]) else { continue }
             let parts = address.split(whereSeparator: { $0 == "," || $0 == "，" })
-            for part in [parts.last, parts.first] {
-                guard let name = part?.trimmingCharacters(in: .whitespacesAndNewlines), name.count > 2 else { continue }
+            let tail = parts.last.map { part in
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                // A card can end in "Japan 100-0001". Strip only a separate
+                // postal token for comparison, keeping the displayed address.
+                guard let space = trimmed.lastIndex(where: \.isWhitespace),
+                      trimmed[trimmed.index(after: space)...].wholeMatch(of: #/[0-9]{3,7}|[0-9]{3,5}-[0-9]{3,4}/#) != nil else { return trimmed }
+                return trimmed[..<space].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            for name in [tail, parts.first?.trimmingCharacters(in: .whitespacesAndNewlines)] {
+                guard let name, name.count > 2 else { continue }
                 if let code = ELVCountry.code(for: name) ?? localizedCountries[name] { return code }
             }
         }

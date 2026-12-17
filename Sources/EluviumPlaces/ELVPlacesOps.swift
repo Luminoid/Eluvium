@@ -20,6 +20,23 @@ public enum ELVPlacesOps {
         registerAnchorLadder()
         registerMapKitLookup(searcher: searcher)
         registerMapKitLookupV2(searcher: searcher, geocoder: geocoder)
+        registerLocalizedAppleName(searcher: searcher)
+    }
+
+    /// Use the same verified identity as the web request. A share with
+    /// conflicting IDs or only a coordinate cannot authorize a replacement.
+    private static func registerLocalizedAppleName(searcher: any ELVPlaceSearching) {
+        let resolver = ELVPlaceResolver(searcher: searcher, timeoutSeconds: 5)
+        ELVNativeOps.registerAsync("place.localizedAppleName") { input, context in
+            guard let url = context.url, case let .geo(latitude, longitude) = context.fields["geo"],
+                  let language = input["language"], !language.isEmpty, language.utf8.count <= 35,
+                  let id = ELVPlaceNames.text(context.fields["mapKitPlaceID"]) ?? ELVRequestLocalization.appleLookupID(url) else { return nil }
+            let page = ELVRequestLocalization.applePlacePageURL(url, matchedID: id)
+            guard ELVRequestLocalization.appleLookupID(page) == id else { return nil }
+            let pin = ELVAnchorLadder.Point(latitude: latitude, longitude: longitude)
+            guard let name = try await resolver.localizedName(for: id, at: pin, language: language) else { return nil }
+            return ["name": .text(name)]
+        }
     }
 
     /// `geo.anchorLadder@1`: the pure trust decision over coordinates the
